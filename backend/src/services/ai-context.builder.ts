@@ -22,9 +22,10 @@ export interface DeploymentAiContext {
  */
 export function buildDeploymentAiContext(
   deployment: Deployment & { project?: { name?: string } },
-  allLogs: BuildLog[]
+  allLogs: BuildLog[],
+  totalAvailableLogsOverride?: number
 ): DeploymentAiContext {
-  const totalAvailableLogs = allLogs.length;
+  const totalAvailableLogs = totalAvailableLogsOverride ?? allLogs.length;
 
   // 1. Compile Deployment Metadata Header
   const durationSec = deployment.durationMs != null ? Math.round(deployment.durationMs / 1000) : null;

@@ -36,10 +36,22 @@ export const createDeployment = async (req: AuthRequest, res: Response) => {
 
     const { branch: customBranch, dockerfilePath: customDockerfilePath } = req.body || {};
 
-    // 1. Verify GitHub account connection
-    const githubAccount = await prisma.githubAccount.findUnique({
-      where: { userId },
-    });
+    // 1. Validate Dockerfile path traversal synchronously; verify GitHub connection & project ownership concurrently
+    const customDockerfileTrimmed =
+      typeof customDockerfilePath === "string" && customDockerfilePath.trim()
+        ? customDockerfilePath.trim()
+        : "Dockerfile";
+
+    const [githubAccount, projectPreview] = await Promise.all([
+      prisma.githubAccount.findUnique({
+        where: { userId },
+        select: { accessToken: true },
+      }),
+      prisma.project.findFirst({
+        where: { id: projectId, userId },
+        select: { id: true, repositoryName: true, repositoryUrl: true, branch: true },
+      }),
+    ]);
 
     if (!githubAccount || !githubAccount.accessToken) {
       return res.status(400).json({
@@ -48,112 +60,148 @@ export const createDeployment = async (req: AuthRequest, res: Response) => {
       });
     }
 
-    // 2. Transaction with row-level lock on Project to serialize queue-limit enforcement
+    if (!projectPreview) {
+      return res.status(404).json({
+        success: false,
+        message: "Project not found or access denied.",
+      });
+    }
+
+    if (
+      customDockerfileTrimmed.includes("..") ||
+      customDockerfileTrimmed.startsWith("/") ||
+      customDockerfileTrimmed.startsWith("\\")
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid Dockerfile path: directory traversal is prohibited.",
+      });
+    }
+
+    const customBranchTrimmed =
+      typeof customBranch === "string" && customBranch.trim() ? customBranch.trim() : null;
+
+    const validateBuildInputs = async (repoUrl: string | null, branchName: string) => {
+      if (!repoUrl) {
+        throw { status: 400, message: "Project does not have a configured repository URL." };
+      }
+
+      try {
+        validateRepositoryUrl(repoUrl);
+      } catch (urlErr: any) {
+        throw { status: 400, message: urlErr.message || "Invalid repository URL." };
+      }
+
+      try {
+        await validateBranchName(branchName);
+      } catch (branchErr: any) {
+        throw { status: 400, message: branchErr.message || "Invalid branch name." };
+      }
+    };
+
+    // 2. Validate outside the transaction, then hold Project FOR UPDATE lock strictly for limit check + insert
+    let candidateRepoUrl = projectPreview.repositoryUrl;
+    let candidateBranch = customBranchTrimmed || projectPreview.branch || "main";
     let deployment;
     try {
-      deployment = await prisma.$transaction(async (tx) => {
-        // Exclusively lock Project row
-        const projects = await tx.$queryRaw<
-          Array<{ id: string; repositoryName: string | null; repositoryUrl: string | null; branch: string | null }>
-        >`
-          SELECT "id", "repositoryName", "repositoryUrl", "branch"
-          FROM "Project"
-          WHERE "id" = ${projectId} AND "userId" = ${userId}
-          FOR UPDATE;
-        `;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        // External Git subprocess and URL checks execute outside any open transaction or row lock
+        await validateBuildInputs(candidateRepoUrl, candidateBranch);
 
-        if (!projects || projects.length === 0) {
-          throw { status: 404, message: "Project not found or access denied." };
-        }
+        const txResult = await prisma.$transaction(async (tx) => {
+          // Exclusively lock Project row
+          const projects = await tx.$queryRaw<
+            Array<{ id: string; repositoryName: string | null; repositoryUrl: string | null; branch: string | null }>
+          >`
+            SELECT "id", "repositoryName", "repositoryUrl", "branch"
+            FROM "Project"
+            WHERE "id" = ${projectId} AND "userId" = ${userId}
+            FOR UPDATE;
+          `;
 
-        const project = projects[0];
-
-        if (!project.repositoryUrl) {
-          throw { status: 400, message: "Project does not have a configured repository URL." };
-        }
-
-        // Validate repository URL syntax
-        try {
-          validateRepositoryUrl(project.repositoryUrl);
-        } catch (urlErr: any) {
-          throw { status: 400, message: urlErr.message || "Invalid repository URL." };
-        }
-
-        // Count non-terminal deployments under the lock
-        const activeCountResult = await tx.$queryRaw<Array<{ count: bigint }>>`
-          SELECT COUNT(*)::bigint as count
-          FROM "Deployment"
-          WHERE "projectId" = ${projectId}
-            AND "status" IN ('QUEUED'::"DeploymentStatus", 'INITIALIZING'::"DeploymentStatus", 'BUILDING'::"DeploymentStatus", 'STARTING'::"DeploymentStatus");
-        `;
-
-        const activeCount = Number(activeCountResult[0]?.count ?? 0);
-
-        if (activeCount >= 2) {
-          throw {
-            status: 409,
-            message: "Project queue limit reached. Maximum 1 active build and 1 queued build permitted.",
-          };
-        }
-
-        // Sanitize branch
-        const targetBranch =
-          typeof customBranch === "string" && customBranch.trim()
-            ? customBranch.trim()
-            : project.branch || "main";
-
-        try {
-          await validateBranchName(targetBranch);
-        } catch (branchErr: any) {
-          throw { status: 400, message: branchErr.message || "Invalid branch name." };
-        }
-
-        // Sanitize dockerfilePath
-        let targetDockerfilePath = "Dockerfile";
-        if (typeof customDockerfilePath === "string" && customDockerfilePath.trim()) {
-          const trimmed = customDockerfilePath.trim();
-          if (trimmed.includes("..") || trimmed.startsWith("/") || trimmed.startsWith("\\")) {
-            throw { status: 400, message: "Invalid Dockerfile path: directory traversal is prohibited." };
+          if (!projects || projects.length === 0) {
+            throw { status: 404, message: "Project not found or access denied." };
           }
-          targetDockerfilePath = trimmed;
+
+          const project = projects[0];
+          const lockedBranch = customBranchTrimmed || project.branch || "main";
+
+          // Prevent TOCTOU race if Project config mutated before FOR UPDATE lock; exit lock before revalidating
+          if (!project.repositoryUrl || project.repositoryUrl !== candidateRepoUrl || lockedBranch !== candidateBranch) {
+            return {
+              staleConfig: true as const,
+              repositoryUrl: project.repositoryUrl,
+              branch: lockedBranch,
+            };
+          }
+
+          // Count non-terminal deployments under the lock
+          const activeCountResult = await tx.$queryRaw<Array<{ count: bigint }>>`
+            SELECT COUNT(*)::bigint as count
+            FROM "Deployment"
+            WHERE "projectId" = ${projectId}
+              AND "status" IN ('QUEUED'::"DeploymentStatus", 'INITIALIZING'::"DeploymentStatus", 'BUILDING'::"DeploymentStatus", 'STARTING'::"DeploymentStatus");
+          `;
+
+          const activeCount = Number(activeCountResult[0]?.count ?? 0);
+
+          if (activeCount >= 2) {
+            throw {
+              status: 409,
+              message: "Project queue limit reached. Maximum 1 active build and 1 queued build permitted.",
+            };
+          }
+
+          // Create initial QUEUED deployment (seed sequence=1 log and advance counter to 2 atomically)
+          const newDep = await tx.deployment.create({
+            data: {
+              projectId,
+              status: "QUEUED",
+              repositoryName: project.repositoryName || "repository",
+              repositoryUrl: project.repositoryUrl,
+              branch: lockedBranch,
+              dockerfilePath: customDockerfileTrimmed,
+              nextLogSequence: 2,
+              logs: {
+                create: {
+                  line: "[SYSTEM] Deployment queued by user.",
+                  stream: LogStream.SYSTEM,
+                  sequence: 1,
+                },
+              },
+            },
+          });
+
+          // Conditionally update Project.status using newest-only invariant
+          await tx.project.updateMany({
+            where: {
+              id: projectId,
+              deployments: {
+                none: {
+                  createdAt: { gt: newDep.createdAt },
+                },
+              },
+            },
+            data: {
+              status: "queued",
+            },
+          });
+
+          return { staleConfig: false as const, deployment: newDep };
+        }, { maxWait: 5000, timeout: 10000 });
+
+        if (!txResult.staleConfig) {
+          deployment = txResult.deployment;
+          break;
         }
 
-        // Create initial QUEUED deployment
-        const newDep = await tx.deployment.create({
-          data: {
-            projectId,
-            status: "QUEUED",
-            repositoryName: project.repositoryName || "repository",
-            repositoryUrl: project.repositoryUrl,
-            branch: targetBranch,
-            dockerfilePath: targetDockerfilePath,
-            logs: {
-              create: {
-                line: "[SYSTEM] Deployment queued by user.",
-                stream: LogStream.SYSTEM,
-                sequence: 1,
-              },
-            },
-          },
-        });
+        candidateRepoUrl = txResult.repositoryUrl;
+        candidateBranch = txResult.branch;
+      }
 
-        // Conditionally update Project.status using newest-only invariant
-        await tx.project.updateMany({
-          where: {
-            id: projectId,
-            deployments: {
-              none: {
-                createdAt: { gt: newDep.createdAt },
-              },
-            },
-          },
-          data: {
-            status: "queued",
-          },
-        });
-
-        return newDep;
-      });
+      if (!deployment) {
+        throw { status: 409, message: "Project configuration changed concurrently. Please retry." };
+      }
     } catch (txError: any) {
       if (txError.status) {
         return res.status(txError.status).json({ success: false, message: txError.message });
@@ -395,24 +443,142 @@ export const getDeploymentRawLogs = async (req: AuthRequest, res: Response) => {
       return res.status(404).json({ success: false, message: "Deployment not found or access denied." });
     }
 
-    const logs = await prisma.buildLog.findMany({
-      where: { deploymentId },
-      orderBy: { sequence: "asc" },
-    });
-
-    const lines = logs.map(
-      (l) => `[${l.timestamp.toISOString()}] [${l.stream}] [${l.sequence}] ${l.line}`
-    );
-    const rawContent = lines.join("\n") + (lines.length > 0 ? "\n" : "");
-
+    const RAW_LOG_CHUNK_SIZE = 500;
+    const filename = `deployment-${deploymentId.substring(0, 8)}.log`;
     res.setHeader("Content-Type", "text/plain; charset=utf-8");
-    res.setHeader(
-      "Content-Disposition",
-      `attachment; filename="deployment-${deploymentId.substring(0, 8)}.log"`
-    );
-    return res.status(200).send(rawContent);
+    res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+
+    const canStream =
+      typeof (res as any).write === "function" && typeof (res as any).end === "function";
+
+    const formatLogChunk = (
+      logs: Array<{ timestamp: Date; stream: string; sequence: number; line: string }>
+    ): string =>
+      logs
+        .map((l) => `[${l.timestamp.toISOString()}] [${l.stream}] [${l.sequence}] ${l.line}\n`)
+        .join("");
+
+    if (!canStream) {
+      // Compatibility fallback for lightweight mock Response objects supporting only status().send()
+      const chunks: string[] = [];
+      let lastSequence: number | undefined;
+      while (true) {
+        const batch = await prisma.buildLog.findMany({
+          where:
+            lastSequence === undefined
+              ? { deploymentId }
+              : { deploymentId, sequence: { gt: lastSequence } },
+          orderBy: { sequence: "asc" },
+          take: RAW_LOG_CHUNK_SIZE,
+          select: { timestamp: true, stream: true, sequence: true, line: true },
+        });
+        if (batch.length === 0) break;
+        chunks.push(formatLogChunk(batch));
+        lastSequence = batch[batch.length - 1].sequence;
+        if (batch.length < RAW_LOG_CHUNK_SIZE) break;
+      }
+      return res.status(200).send(chunks.join(""));
+    }
+
+    let clientDisconnected = false;
+    let responseEnded = false;
+
+    const markDisconnected = () => {
+      if (!responseEnded) {
+        clientDisconnected = true;
+      }
+    };
+
+    if (typeof (req as any).on === "function") {
+      (req as any).on("aborted", markDisconnected);
+    }
+    if (typeof (res as any).on === "function") {
+      (res as any).on("close", markDisconnected);
+      (res as any).on("error", markDisconnected);
+    }
+
+    res.status(200);
+
+    try {
+      let lastSequence: number | undefined;
+      while (!clientDisconnected && !(req as any).destroyed && !(res as any).destroyed) {
+        const batch = await prisma.buildLog.findMany({
+          where:
+            lastSequence === undefined
+              ? { deploymentId }
+              : { deploymentId, sequence: { gt: lastSequence } },
+          orderBy: { sequence: "asc" },
+          take: RAW_LOG_CHUNK_SIZE,
+          select: { timestamp: true, stream: true, sequence: true, line: true },
+        });
+
+        if (batch.length === 0) break;
+        lastSequence = batch[batch.length - 1].sequence;
+
+        if (clientDisconnected || (req as any).destroyed || (res as any).destroyed) {
+          break;
+        }
+
+        const payload = formatLogChunk(batch);
+        const canContinue = (res as any).write(payload);
+        if (!canContinue && !clientDisconnected && typeof (res as any).once === "function") {
+          await new Promise<void>((resolve) => {
+            const cleanupDrainWait = () => {
+              if (typeof (res as any).off === "function") {
+                (res as any).off("drain", onDrain);
+                (res as any).off("close", onStop);
+                (res as any).off("error", onStop);
+              } else if (typeof (res as any).removeListener === "function") {
+                (res as any).removeListener("drain", onDrain);
+                (res as any).removeListener("close", onStop);
+                (res as any).removeListener("error", onStop);
+              }
+            };
+            const onDrain = () => {
+              cleanupDrainWait();
+              resolve();
+            };
+            const onStop = () => {
+              markDisconnected();
+              cleanupDrainWait();
+              resolve();
+            };
+            (res as any).once("drain", onDrain);
+            (res as any).once("close", onStop);
+            (res as any).once("error", onStop);
+          });
+        }
+
+        if (batch.length < RAW_LOG_CHUNK_SIZE) break;
+      }
+
+      if (!clientDisconnected && !(res as any).writableEnded) {
+        responseEnded = true;
+        (res as any).end();
+      }
+      return res;
+    } finally {
+      if (typeof (req as any).off === "function") {
+        (req as any).off("aborted", markDisconnected);
+      } else if (typeof (req as any).removeListener === "function") {
+        (req as any).removeListener("aborted", markDisconnected);
+      }
+      if (typeof (res as any).off === "function") {
+        (res as any).off("close", markDisconnected);
+        (res as any).off("error", markDisconnected);
+      } else if (typeof (res as any).removeListener === "function") {
+        (res as any).removeListener("close", markDisconnected);
+        (res as any).removeListener("error", markDisconnected);
+      }
+    }
   } catch (error) {
     console.error("Error fetching raw deployment logs:", error);
+    if (res.headersSent) {
+      if (typeof (res as any).end === "function" && !(res as any).writableEnded) {
+        (res as any).end();
+      }
+      return res;
+    }
     return res.status(500).json({ success: false, message: "Failed to fetch raw deployment logs." });
   }
 };
@@ -665,29 +831,11 @@ export const restartDeploymentHandler = async (
       ? req.params.deploymentId[0]
       : req.params.deploymentId;
 
-    const deployment = await prisma.deployment.findFirst({
-      where: {
-        id: deploymentId,
-        project: { userId },
-      },
-      include: { project: true },
-    });
-
-    if (!deployment) {
-      return res.status(404).json({ success: false, message: "Deployment not found or access denied." });
-    }
-
-    if (deployment.status !== "STOPPED" && deployment.status !== "CRASHED") {
-      return res.status(400).json({
-        success: false,
-        message: `Cannot restart deployment in status ${deployment.status}. Only STOPPED or CRASHED deployments can be restarted.`,
-      });
-    }
-
     // Atomic state transition to QUEUED to persist restart intent durably in PostgreSQL
     const claimUpdate = await prisma.deployment.updateMany({
       where: {
         id: deploymentId,
+        project: { userId },
         status: { in: ["STOPPED", "CRASHED"] },
       },
       data: {
@@ -699,6 +847,25 @@ export const restartDeploymentHandler = async (
     });
 
     if (claimUpdate.count === 0) {
+      const deployment = await prisma.deployment.findFirst({
+        where: {
+          id: deploymentId,
+          project: { userId },
+        },
+        select: { status: true },
+      });
+
+      if (!deployment) {
+        return res.status(404).json({ success: false, message: "Deployment not found or access denied." });
+      }
+
+      if (deployment.status !== "STOPPED" && deployment.status !== "CRASHED") {
+        return res.status(400).json({
+          success: false,
+          message: `Cannot restart deployment in status ${deployment.status}. Only STOPPED or CRASHED deployments can be restarted.`,
+        });
+      }
+
       return res.status(409).json({
         success: false,
         message: "Deployment restart is already in progress or status has changed.",

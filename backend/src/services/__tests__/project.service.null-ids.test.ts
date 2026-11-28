@@ -1,5 +1,8 @@
+import "../../utils/setupTestEnv";
 import assert from "assert";
+import crypto from "crypto";
 import prisma from "../../lib/prisma";
+import { verifyTestDatabaseIdentity } from "../../utils/testDbGuard";
 import { getUserProjects } from "../project.service";
 
 async function runNullAndValidStringRegressionTest() {
@@ -37,84 +40,89 @@ async function runNullAndValidStringRegressionTest() {
 
   // 2. Database integration test with real PostgreSQL records
   console.log("[TEST 2/2] Integration test with real DB records: null, same-as-latest, and missing-from-latest");
-  const testUser = await prisma.user.create({
-    data: {
-      name: "Type Predicate Test User",
-      email: `type-pred-${Date.now()}@example.com`,
-    },
-  });
-
-  const projectWithNullLive = await prisma.project.create({
-    data: {
-      name: "proj-null-live",
-      userId: testUser.id,
-      status: "idle",
-      liveDeploymentId: null,
-    },
-  });
-
-  const projectWithLatestLive = await prisma.project.create({
-    data: {
-      name: "proj-latest-live",
-      userId: testUser.id,
-      status: "ready",
-    },
-  });
-
-  const depLatest = await prisma.deployment.create({
-    data: {
-      projectId: projectWithLatestLive.id,
-      repositoryName: "acme/latest-live",
-      repositoryUrl: "https://github.com/acme/latest-live",
-      branch: "main",
-      status: "RUNNING",
-      localUrl: "http://localhost:54321",
-    },
-  });
-
-  await prisma.project.update({
-    where: { id: projectWithLatestLive.id },
-    data: { liveDeploymentId: depLatest.id },
-  });
-
-  const projectWithOlderLive = await prisma.project.create({
-    data: {
-      name: "proj-older-live",
-      userId: testUser.id,
-      status: "ready",
-    },
-  });
-
-  const depOlderLive = await prisma.deployment.create({
-    data: {
-      projectId: projectWithOlderLive.id,
-      repositoryName: "acme/older-live",
-      repositoryUrl: "https://github.com/acme/older-live",
-      branch: "main",
-      status: "RUNNING",
-      localUrl: "http://localhost:54322",
-      createdAt: new Date(Date.now() - 3600000),
-    },
-  });
-
-  await prisma.project.update({
-    where: { id: projectWithOlderLive.id },
-    data: { liveDeploymentId: depOlderLive.id },
-  });
-
-  // Newer deployment in-flight for projectWithOlderLive
-  const depNewerBuilding = await prisma.deployment.create({
-    data: {
-      projectId: projectWithOlderLive.id,
-      repositoryName: "acme/older-live",
-      repositoryUrl: "https://github.com/acme/older-live",
-      branch: "main",
-      status: "BUILDING",
-      createdAt: new Date(),
-    },
-  });
+  const runId = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
+  let testUser: any;
 
   try {
+    await verifyTestDatabaseIdentity(prisma);
+
+    testUser = await prisma.user.create({
+      data: {
+        name: "Type Predicate Test User",
+        email: `type-pred-${runId}@example.com`,
+      },
+    });
+
+    const projectWithNullLive = await prisma.project.create({
+      data: {
+        name: `proj-null-live-${runId}`,
+        userId: testUser.id,
+        status: "idle",
+        liveDeploymentId: null,
+      },
+    });
+
+    const projectWithLatestLive = await prisma.project.create({
+      data: {
+        name: `proj-latest-live-${runId}`,
+        userId: testUser.id,
+        status: "ready",
+      },
+    });
+
+    const depLatest = await prisma.deployment.create({
+      data: {
+        projectId: projectWithLatestLive.id,
+        repositoryName: "acme/latest-live",
+        repositoryUrl: "https://github.com/acme/latest-live",
+        branch: "main",
+        status: "RUNNING",
+        localUrl: "http://localhost:54321",
+      },
+    });
+
+    await prisma.project.update({
+      where: { id: projectWithLatestLive.id },
+      data: { liveDeploymentId: depLatest.id },
+    });
+
+    const projectWithOlderLive = await prisma.project.create({
+      data: {
+        name: `proj-older-live-${runId}`,
+        userId: testUser.id,
+        status: "ready",
+      },
+    });
+
+    const depOlderLive = await prisma.deployment.create({
+      data: {
+        projectId: projectWithOlderLive.id,
+        repositoryName: "acme/older-live",
+        repositoryUrl: "https://github.com/acme/older-live",
+        branch: "main",
+        status: "RUNNING",
+        localUrl: "http://localhost:54322",
+        createdAt: new Date(Date.now() - 3600000),
+      },
+    });
+
+    await prisma.project.update({
+      where: { id: projectWithOlderLive.id },
+      data: { liveDeploymentId: depOlderLive.id },
+    });
+
+    // Newer deployment in-flight for projectWithOlderLive
+    const depNewerBuilding = await prisma.deployment.create({
+      data: {
+        projectId: projectWithOlderLive.id,
+        repositoryName: "acme/older-live",
+        repositoryUrl: "https://github.com/acme/older-live",
+        branch: "main",
+        status: "BUILDING",
+        createdAt: new Date(),
+      },
+    });
+
     const userProjects = await getUserProjects(testUser.id);
     assert.strictEqual(userProjects.length, 3);
 
@@ -142,13 +150,18 @@ async function runNullAndValidStringRegressionTest() {
     console.log("  NULL & STRING REGRESSION TESTS PASSED SUCCESSFULLY!             ");
     console.log("==================================================================\n");
   } finally {
-    await prisma.deployment.deleteMany({
-      where: {
-        projectId: { in: [projectWithNullLive.id, projectWithLatestLive.id, projectWithOlderLive.id] },
-      },
-    });
-    await prisma.project.deleteMany({ where: { userId: testUser.id } });
-    await prisma.user.deleteMany({ where: { id: testUser.id } });
+    try {
+      if (testUser?.id) {
+        await prisma.deployment.deleteMany({
+          where: { project: { userId: testUser.id } },
+        });
+        await prisma.project.deleteMany({ where: { userId: testUser.id } });
+        await prisma.user.deleteMany({ where: { id: testUser.id } });
+      }
+    } catch (cleanupErr) {
+      console.warn("Cleanup warning:", cleanupErr);
+    }
+    await prisma.$disconnect().catch(() => {});
   }
 }
 

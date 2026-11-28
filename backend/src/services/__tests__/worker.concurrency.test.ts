@@ -1,3 +1,4 @@
+import "../../utils/setupTestEnv";
 import assert from "assert";
 import { DeploymentWorker } from "../deployment.worker";
 import { Deployment } from "@prisma/client";

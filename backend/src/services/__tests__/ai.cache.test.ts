@@ -1,5 +1,8 @@
+import "../../utils/setupTestEnv";
 import assert from "assert";
+import crypto from "crypto";
 import prisma from "../../lib/prisma";
+import { verifyTestDatabaseIdentity } from "../../utils/testDbGuard";
 import { LogStream } from "@prisma/client";
 import {
   queryDeploymentAi,
@@ -21,7 +24,7 @@ async function runAiCacheTests() {
   console.log("  Target Model: gemini-3.1-flash-lite                             ");
   console.log("==================================================================\n");
 
-  const timestamp = Date.now();
+  const timestamp = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
   let user: any;
   let project: any;
   let deploymentA: any;
@@ -57,6 +60,7 @@ async function runAiCacheTests() {
   };
 
   try {
+    await verifyTestDatabaseIdentity(prisma);
     setAiClientOverride(mockAiClient);
 
     // --------------------------------------------------------------------------
@@ -439,14 +443,20 @@ async function runAiCacheTests() {
     console.log("==================================================================");
   } finally {
     resetAiClientOverride();
-    if (project?.id) {
-      await prisma.buildLog.deleteMany({ where: { deployment: { projectId: project.id } } });
-      await prisma.deployment.deleteMany({ where: { projectId: project.id } });
-      await prisma.project.delete({ where: { id: project.id } });
+    aiRateLimiter.reset();
+    try {
+      if (project?.id) {
+        await prisma.buildLog.deleteMany({ where: { deployment: { projectId: project.id } } });
+        await prisma.deployment.deleteMany({ where: { projectId: project.id } });
+        await prisma.project.deleteMany({ where: { id: project.id } });
+      }
+      if (user?.id) {
+        await prisma.user.deleteMany({ where: { id: user.id } });
+      }
+    } catch (cleanupErr) {
+      console.error("Cleanup error (non-fatal):", cleanupErr);
     }
-    if (user?.id) {
-      await prisma.user.delete({ where: { id: user.id } });
-    }
+    await prisma.$disconnect().catch(() => {});
   }
 }
 

@@ -1,5 +1,8 @@
+import "../../utils/setupTestEnv";
 import assert from "assert";
+import crypto from "crypto";
 import prisma from "../../lib/prisma";
+import { verifyTestDatabaseIdentity } from "../../utils/testDbGuard";
 import { LogStream } from "@prisma/client";
 import {
   queryDeploymentAi,
@@ -23,7 +26,7 @@ async function runDeploymentAiTests() {
   console.log("  MODULE 7: AI ASSISTANT FOR LOGS REGRESSION & VERIFICATION SUITE ");
   console.log("==================================================================\n");
 
-  const timestamp = Date.now();
+  const timestamp = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
   const testUserAEmail = `mod7-user-a-${timestamp}@example.com`;
   const testUserBEmail = `mod7-user-b-${timestamp}@example.com`;
 
@@ -46,6 +49,7 @@ async function runDeploymentAiTests() {
   };
 
   try {
+    await verifyTestDatabaseIdentity(prisma);
     // Inject mock AI client for deterministic test verification
     setAiClientOverride(mockAiClient);
 
@@ -609,26 +613,150 @@ async function runDeploymentAiTests() {
     assert.strictEqual(rateLimitHeader, "15");
     console.log("  ✓ Test 18 passed: Per-minute rate limit mapped to AI_RATE_LIMIT_EXCEEDED with 15s retry header\n");
 
+    // --------------------------------------------------------------------------
+    // Test 19: Bounded AI Log Context Retrieval & Targeted Citation Validation (600+ logs)
+    // --------------------------------------------------------------------------
+    console.log("Test 19: Bounded AI log context retrieval & targeted citation validation (600 logs)...");
+    aiRateLimiter.reset();
+    const largeDep = await prisma.deployment.create({
+      data: {
+        projectId: projectA.id,
+        repositoryName: "org/large-ai-logs",
+        repositoryUrl: "https://github.com/org/large-ai-logs",
+        branch: "main",
+        status: "FAILED",
+      },
+    });
+
+    const LARGE_COUNT = 600;
+    await prisma.buildLog.createMany({
+      data: Array.from({ length: LARGE_COUNT }, (_, i) => {
+        const seq = i + 1;
+        let stream: LogStream = LogStream.STDOUT;
+        let line = `normal build line ${seq}`;
+        if (seq === 1) {
+          stream = LogStream.SYSTEM;
+          line = "SYSTEM INIT: preparing workspace";
+        } else if (seq === 200) {
+          stream = LogStream.STDERR;
+          line = "npm ERR! ERESOLVE unable to resolve dependency tree";
+        } else if (seq === 350) {
+          line = "Fatal exception in bundler step";
+        } else if (seq === LARGE_COUNT) {
+          stream = LogStream.SYSTEM;
+          line = "Build aborted with exit code 1";
+        }
+        return {
+          deploymentId: largeDep.id,
+          line,
+          stream,
+          sequence: seq,
+          timestamp: new Date(Date.now() - (LARGE_COUNT - seq) * 10),
+        };
+      }),
+    });
+
+    const origAiFindMany = prisma.buildLog.findMany.bind(prisma.buildLog);
+    try {
+      let findManyCallsForLargeDep = 0;
+      const queriedSequences: number[] = [];
+      (prisma.buildLog as any).findMany = async (args: any) => {
+        if (args?.where?.deploymentId === largeDep.id) {
+          findManyCallsForLargeDep += 1;
+          if (Array.isArray(args?.where?.sequence?.in)) {
+            queriedSequences.push(...args.where.sequence.in);
+          }
+        }
+        return origAiFindMany(args);
+      };
+
+      let capturedLargePrompt = "";
+      setAiClientOverride({
+        generateContent: async (params) => {
+          capturedLargePrompt = params.prompt;
+          return "Issue started after [Seq #1] when dependency error hit [Seq #200]. Ignore fake [Seq #99999].";
+        },
+      });
+
+      const res19a = await queryDeploymentAi(largeDep.id, userA.id, {
+        mode: "beginner",
+        action: "analysis",
+        bypassCache: true,
+      });
+
+      assert.strictEqual(res19a.contextStats.totalLogs, LARGE_COUNT, "Total log count must stay exact (600)");
+      assert(
+        res19a.contextStats.selectedLogs <= MAX_CONTEXT_LINES,
+        `Selected logs (${res19a.contextStats.selectedLogs}) must remain bounded <= ${MAX_CONTEXT_LINES}`
+      );
+      assert(capturedLargePrompt.includes("[Seq #1]"), "Prompt must retain head/SYSTEM log #1");
+      assert(capturedLargePrompt.includes("[Seq #200]"), "Prompt must retain middle STDERR error #200");
+      assert(capturedLargePrompt.includes("[Seq #350]"), "Prompt must retain middle keyword error #350");
+      assert(capturedLargePrompt.includes(`[Seq #${LARGE_COUNT}]`), "Prompt must retain tail SYSTEM failure #600");
+      assert.strictEqual(findManyCallsForLargeDep, 1, "Only unseen citation check should call findMany");
+      assert.deepStrictEqual(queriedSequences, [99999], "Candidate sequences (#1, #200) must validate without DB query");
+      assert.deepStrictEqual(res19a.citedSequences, [1, 200]);
+      assert.deepStrictEqual(res19a.invalidCitations, [99999]);
+      assert.strictEqual(res19a.citationsValidated, false);
+
+      // Verify valid middle citation unseen in candidate context (#255) is validated via targeted DB lookup
+      findManyCallsForLargeDep = 0;
+      queriedSequences.length = 0;
+      setAiClientOverride({
+        generateContent: async () => "Middle build step [Seq #255] and valid tail [Seq #600], bogus [Seq #88888] & [Seq #9999999999999].",
+      });
+      const res19b = await queryDeploymentAi(largeDep.id, userA.id, {
+        mode: "beginner",
+        action: "analysis",
+        question: "Any bogus citations?",
+        bypassCache: true,
+      });
+      assert.deepStrictEqual(queriedSequences, [255, 88888], "Targeted lookup checks unseen IN-range #255 and #88888");
+      assert.deepStrictEqual(res19b.citedSequences, [255, 600]);
+      assert.deepStrictEqual(res19b.invalidCitations, [88888, 9999999999999]);
+      assert.strictEqual(res19b.citationsValidated, false);
+
+      // Verify 0 DB citation queries when AI only cites sequences already loaded in context
+      findManyCallsForLargeDep = 0;
+      setAiClientOverride({
+        generateContent: async () => "Confirmed via [Seq #1] and [Seq #200].",
+      });
+      const res19c = await queryDeploymentAi(largeDep.id, userA.id, {
+        mode: "beginner",
+        action: "analysis",
+        question: "Only valid citations?",
+        bypassCache: true,
+      });
+      assert.strictEqual(findManyCallsForLargeDep, 0, "Zero extra DB queries when all citations exist in candidate context");
+      assert.deepStrictEqual(res19c.citedSequences, [1, 200]);
+      assert.strictEqual(res19c.citationsValidated, true);
+    } finally {
+      (prisma.buildLog as any).findMany = origAiFindMany;
+      resetAiClientOverride();
+      await prisma.deployment.deleteMany({ where: { id: largeDep.id } }).catch(() => {});
+    }
+    console.log("  ✓ Test 19 passed: Bounded AI context & targeted citation validation verified on 600 logs\n");
+
     console.log("==================================================================");
-    console.log("  ALL 18 MODULE 7 AI ASSISTANT REGRESSION TESTS PASSED!          ");
+    console.log("  ALL 19 MODULE 7 AI ASSISTANT REGRESSION TESTS PASSED!          ");
     console.log("==================================================================");
   } finally {
     // Teardown test entities
+    aiRateLimiter.reset();
     try {
       resetAiClientOverride();
       if (projectA?.id) {
         await prisma.deployment.deleteMany({ where: { projectId: projectA.id } });
-        await prisma.project.delete({ where: { id: projectA.id } });
+        await prisma.project.deleteMany({ where: { id: projectA.id } });
       }
-      if (userA?.id) {
-        await prisma.user.delete({ where: { id: userA.id } });
-      }
-      if (userB?.id) {
-        await prisma.user.delete({ where: { id: userB.id } });
+      const userIds = [userA?.id, userB?.id].filter(Boolean);
+      if (userIds.length > 0) {
+        await prisma.user.deleteMany({ where: { id: { in: userIds } } });
       }
     } catch (cleanupErr) {
       console.error("Test cleanup error (non-fatal):", cleanupErr);
     }
+    await prisma.$disconnect().catch(() => {});
   }
 }
 

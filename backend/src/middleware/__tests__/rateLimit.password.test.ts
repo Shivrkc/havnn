@@ -1,6 +1,10 @@
+import "../../utils/setupTestEnv";
 import assert from "assert";
+import crypto from "crypto";
 import http from "http";
 import app from "../../app";
+import prisma from "../../lib/prisma";
+import { verifyTestDatabaseIdentity } from "../../utils/testDbGuard";
 import { rateLimiterStore } from "../rateLimit.middleware";
 
 async function makeRequest(options: http.RequestOptions, body?: any): Promise<{ statusCode: number; headers: http.IncomingHttpHeaders; body: any }> {
@@ -42,16 +46,31 @@ async function runTest() {
   const address = server.address() as any;
   const port = address.port;
 
+  const runId = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
   const originalTrustProxy = app.get("trust proxy");
+  const originalFetch = globalThis.fetch;
   app.set("trust proxy", 1);
 
+  (globalThis as any).fetch = async (input: any, init: any) => {
+    const url = typeof input === "string" ? input : input?.url || "";
+    if (url.includes("api.resend.com")) {
+      return new Response(JSON.stringify({ id: "mock-rate-limit-email" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    return originalFetch(input, init);
+  };
+
   try {
+    await verifyTestDatabaseIdentity(prisma);
+
     // Clean slate for rate limiter
     rateLimiterStore.reset();
 
     // 1. Test POST /api/auth/forgot-password Account-Aware Rate Limiting
     console.log("1. Testing account-aware rate limiting for /api/auth/forgot-password (limit = 3)...");
-    const testEmail = "victim@example.com";
+    const testEmail = `rl-victim-${runId}@example.com`;
 
     for (let i = 1; i <= 3; i++) {
       const res = await makeRequest(
@@ -65,7 +84,7 @@ async function runTest() {
             "X-Forwarded-For": `192.168.1.${i}`, // Different IPs, same account
           },
         },
-        { email: `  VICTIM@example.com  ` } // Mixed case/spaces to verify normalization in limiter
+        { email: `  RL-VICTIM-${runId}@example.com  ` } // Mixed case/spaces to verify normalization in limiter
       );
 
       assert.strictEqual(
@@ -125,7 +144,7 @@ async function runTest() {
             "X-Forwarded-For": spammerIp,
           },
         },
-        { email: `target${i}@example.com` } // Different accounts, same IP
+        { email: `rl-target-${i}-${runId}@example.com` } // Different accounts, same IP
       );
 
       assert.strictEqual(
@@ -147,7 +166,7 @@ async function runTest() {
           "X-Forwarded-For": spammerIp,
         },
       },
-      { email: "target6@example.com" }
+      { email: `rl-target-6-${runId}@example.com` }
     );
 
     assert.strictEqual(
@@ -226,7 +245,10 @@ async function runTest() {
     // Let's verify rate limiter triggers when requests are authenticated
     // Generate a valid JWT token payload for testing
     const jwt = await import("../../utils/jwt");
-    const mockToken = jwt.generateToken({ id: "test-user-rate-limit-1", email: "test@example.com" });
+    const mockToken = jwt.generateToken({
+      id: `test-user-rate-limit-${runId}`,
+      email: `rl-user-${runId}@example.com`,
+    });
 
     for (let i = 1; i <= 5; i++) {
       const res = await makeRequest(
@@ -284,9 +306,11 @@ async function runTest() {
     console.log("  ALL PASSWORD ENDPOINT RATE LIMITING TESTS PASSED!               ");
     console.log("==================================================================");
   } finally {
+    globalThis.fetch = originalFetch;
     app.set("trust proxy", originalTrustProxy);
     rateLimiterStore.reset();
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    await prisma.$disconnect().catch(() => {});
   }
 }
 

@@ -1,32 +1,38 @@
+import "../../utils/setupTestEnv";
 import assert from "assert";
+import crypto from "crypto";
 import axios from "axios";
 import prisma from "../../lib/prisma";
+import { verifyTestDatabaseIdentity } from "../../utils/testDbGuard";
 import { getGithubRepositories } from "../github.service";
 import { encryptToken } from "../../utils/crypto";
 
 async function runTest() {
   console.log("Starting GitHub Repository Listing Pagination Regression Test...\n");
 
+  const runId = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
   const originalGet = axios.get;
-
-  const testUser = await prisma.user.create({
-    data: {
-      name: "Pagination Test User",
-      email: `gh-pagination-${Date.now()}@example.com`,
-    },
-  });
-
-  await prisma.githubAccount.create({
-    data: {
-      userId: testUser.id,
-      githubUserId: `gh-user-${Date.now()}`,
-      githubUsername: "paginationuser",
-      accessToken: encryptToken("ghp_fakeToken1234567890abcdef"),
-      scope: "repo",
-    },
-  });
+  let testUser: any;
 
   try {
+    await verifyTestDatabaseIdentity(prisma);
+
+    testUser = await prisma.user.create({
+      data: {
+        name: "Pagination Test User",
+        email: `gh-pagination-${runId}@example.com`,
+      },
+    });
+
+    await prisma.githubAccount.create({
+      data: {
+        userId: testUser.id,
+        githubUserId: `gh-user-${runId}`,
+        githubUsername: `paginationuser-${runId}`,
+        accessToken: encryptToken("ghp_fakeToken1234567890abcdef"),
+        scope: "repo",
+      },
+    });
     // -------------------------------------------------------------------------
     // TEST 1: <= 100 repositories returns single page without extra requests
     // -------------------------------------------------------------------------
@@ -174,9 +180,12 @@ async function runTest() {
   } finally {
     axios.get = originalGet;
     try {
-      await prisma.githubAccount.deleteMany({ where: { userId: testUser.id } });
-      await prisma.user.delete({ where: { id: testUser.id } });
+      if (testUser?.id) {
+        await prisma.githubAccount.deleteMany({ where: { userId: testUser.id } });
+        await prisma.user.deleteMany({ where: { id: testUser.id } });
+      }
     } catch {}
+    await prisma.$disconnect().catch(() => {});
   }
 }
 

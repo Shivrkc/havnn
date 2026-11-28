@@ -1,3 +1,4 @@
+import "../../utils/setupTestEnv";
 import assert from "assert";
 import { updateProject } from "../project.controller";
 
@@ -71,18 +72,38 @@ async function runTest() {
 
   // 4. Test undefined name allows update and forwards undefined
   console.log("4. Testing undefined name preserves existing project name...");
-  const projectService = require("../../services/project.service");
-  const originalUpdate = projectService.updateUserProject;
+  const servicePath = require.resolve("../../services/project.service");
+  const controllerPath = require.resolve("../project.controller");
+  const hadServiceCache = Object.prototype.hasOwnProperty.call(require.cache, servicePath);
+  const hadControllerCache = Object.prototype.hasOwnProperty.call(require.cache, controllerPath);
+  const originalServiceEntry = require.cache[servicePath];
+  const originalControllerEntry = require.cache[controllerPath];
+
+  const realProjectService = require(servicePath);
   let capturedUpdateData: any = null;
-  projectService.updateUserProject = async (id: string, userId: string, data: any) => {
-    capturedUpdateData = data;
-    return { id, userId, ...data };
+  const mockedProjectService = {
+    ...realProjectService,
+    updateUserProject: async (id: string, userId: string, data: any) => {
+      capturedUpdateData = data;
+      return { id, userId, ...data };
+    },
   };
 
   try {
+    (require.cache as Record<string, any>)[servicePath] = {
+      ...(originalServiceEntry || {}),
+      id: servicePath,
+      filename: servicePath,
+      loaded: true,
+      exports: mockedProjectService,
+    };
+    delete require.cache[controllerPath];
+
+    const { updateProject: mockedUpdateProject } = require("../project.controller");
+
     resStatus = 0;
     resJson = null;
-    await updateProject(
+    await mockedUpdateProject(
       {
         user: { id: "user-1", email: "test@example.com" },
         params: { id: "proj-1" },
@@ -101,7 +122,7 @@ async function runTest() {
     capturedUpdateData = null;
     resStatus = 0;
     resJson = null;
-    await updateProject(
+    await mockedUpdateProject(
       {
         user: { id: "user-1", email: "test@example.com" },
         params: { id: "proj-1" },
@@ -114,7 +135,16 @@ async function runTest() {
     assert.strictEqual(capturedUpdateData.name, "My Updated Project");
     console.log("   ✓ Valid project name is properly trimmed and accepted");
   } finally {
-    projectService.updateUserProject = originalUpdate;
+    if (hadServiceCache && originalServiceEntry) {
+      require.cache[servicePath] = originalServiceEntry;
+    } else {
+      delete require.cache[servicePath];
+    }
+    if (hadControllerCache && originalControllerEntry) {
+      require.cache[controllerPath] = originalControllerEntry;
+    } else {
+      delete require.cache[controllerPath];
+    }
   }
 
   console.log("\nAll Project Update Validation tests passed successfully!");

@@ -1,5 +1,6 @@
 import { GoogleGenAI } from "@google/genai";
 import prisma from "../lib/prisma";
+import type { BuildLog } from "@prisma/client";
 import {
   AI_REQUEST_TIMEOUT_MS,
   AI_TEMPERATURE,
@@ -259,14 +260,7 @@ REMINDER:
 /**
  * Parses and validates sequence citations from AI text response against actual deployment logs.
  */
-export function extractAndValidateCitations(
-  text: string,
-  logSequences: Set<number>
-): {
-  citedSequences: number[];
-  invalidCitations: number[];
-  citationsValidated: boolean;
-} {
+export function extractCitedSequences(text: string): number[] {
   const sequenceSet = new Set<number>();
   const seqRegex = /\[Seq\s*#(\d+)\]/gi;
   let match: RegExpExecArray | null;
@@ -278,8 +272,20 @@ export function extractAndValidateCitations(
     }
   }
 
-  const allCited = Array.from(sequenceSet).sort((a, b) => a - b);
-  const hasLogs = logSequences.size > 0;
+  return Array.from(sequenceSet).sort((a, b) => a - b);
+}
+
+export function extractAndValidateCitations(
+  text: string,
+  logSequences: Set<number>,
+  hasDeploymentLogs?: boolean
+): {
+  citedSequences: number[];
+  invalidCitations: number[];
+  citationsValidated: boolean;
+} {
+  const allCited = extractCitedSequences(text);
+  const hasLogs = hasDeploymentLogs ?? logSequences.size > 0;
 
   // If deployment has logs, validate cited numbers against actual sequences
   const validCited = allCited.filter((seq) => !hasLogs || logSequences.has(seq));
@@ -414,6 +420,7 @@ export async function queryDeploymentAi(
   let totalAvailableLogs = 0;
   let selectedLogCount = 0;
   let logSequenceSet = new Set<number>();
+  let allDeploymentLogsLoaded = false;
 
   if (scope === "learning") {
     // LEARNING: Do NOT build 30,000 char log context.
@@ -434,14 +441,62 @@ ${
 }
 Answer the technical inquiry directly without referencing unrelated build logs.`;
   } else {
-    // DEPLOYMENT: Fetch all logs for this deployment and build secret-sanitized context
-    const allLogs = await prisma.buildLog.findMany({
-      where: { deploymentId },
-      orderBy: { sequence: "asc" },
-    });
-    logSequenceSet = new Set(allLogs.map((l) => l.sequence));
+    // DEPLOYMENT: Fetch bounded candidate logs (head, tail, critical/error) + exact total count
+    const [totalLogCount, candidateLogs] = await Promise.all([
+      prisma.buildLog.count({ where: { deploymentId } }),
+      prisma.$queryRaw<BuildLog[]>`
+        SELECT "id", "deploymentId", "line", "stream", "sequence", "timestamp"
+        FROM (
+          (
+            SELECT "id", "deploymentId", "line", "stream", "sequence", "timestamp"
+            FROM "BuildLog"
+            WHERE "deploymentId" = ${deploymentId}
+            ORDER BY "sequence" ASC
+            LIMIT 250
+          )
+          UNION
+          (
+            SELECT "id", "deploymentId", "line", "stream", "sequence", "timestamp"
+            FROM "BuildLog"
+            WHERE "deploymentId" = ${deploymentId}
+            ORDER BY "sequence" DESC
+            LIMIT 250
+          )
+          UNION
+          (
+            SELECT "id", "deploymentId", "line", "stream", "sequence", "timestamp"
+            FROM "BuildLog"
+            WHERE "deploymentId" = ${deploymentId}
+              AND (
+                "stream"::text IN ('SYSTEM', 'STDERR')
+                OR "line" ~* '(error|failed|failure|fatal|exception|cannot find|npm err!|command not found|exit code [1-9]|denied|timeout)'
+              )
+            ORDER BY "sequence" ASC
+            LIMIT 15
+          )
+          UNION
+          (
+            SELECT "id", "deploymentId", "line", "stream", "sequence", "timestamp"
+            FROM "BuildLog"
+            WHERE "deploymentId" = ${deploymentId}
+              AND (
+                "stream"::text IN ('SYSTEM', 'STDERR')
+                OR "line" ~* '(error|failed|failure|fatal|exception|cannot find|npm err!|command not found|exit code [1-9]|denied|timeout)'
+              )
+            ORDER BY "sequence" DESC
+            LIMIT 250
+          )
+        ) AS bounded_logs
+        ORDER BY "sequence" ASC
+      `,
+    ]);
 
-    const context = buildDeploymentAiContext(deployment, allLogs);
+    for (const log of candidateLogs) {
+      logSequenceSet.add(log.sequence);
+    }
+    allDeploymentLogsLoaded = candidateLogs.length >= totalLogCount;
+
+    const context = buildDeploymentAiContext(deployment, candidateLogs, totalLogCount);
     totalAvailableLogs = context.totalAvailableLogs;
     selectedLogCount = context.selectedLogCount;
 
@@ -550,9 +605,30 @@ Answer the technical inquiry directly without referencing unrelated build logs.`
   }
 
   // 7. Extract and validate sequence citations against actual logs
+  const rawCited = extractCitedSequences(answer);
+  if (scope !== "learning" && totalAvailableLogs > 0 && rawCited.length > 0 && !allDeploymentLogsLoaded) {
+    const missingFromCandidates = rawCited.filter(
+      (seq) =>
+        !logSequenceSet.has(seq) && Number.isSafeInteger(seq) && seq >= 0 && seq <= 2_147_483_647
+    );
+    if (missingFromCandidates.length > 0) {
+      const matchedLogs = await prisma.buildLog.findMany({
+        where: {
+          deploymentId,
+          sequence: { in: missingFromCandidates },
+        },
+        select: { sequence: true },
+      });
+      for (const row of matchedLogs) {
+        logSequenceSet.add(row.sequence);
+      }
+    }
+  }
+
   const { citedSequences, invalidCitations, citationsValidated } = extractAndValidateCitations(
     answer,
-    logSequenceSet
+    logSequenceSet,
+    scope !== "learning" ? totalAvailableLogs > 0 : false
   );
 
   const latencyMs = Date.now() - startTime;

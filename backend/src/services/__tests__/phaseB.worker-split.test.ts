@@ -1,11 +1,15 @@
+import "../../utils/setupTestEnv";
 import assert from "assert";
+import crypto from "crypto";
 import fs from "fs";
 import os from "os";
 import path from "path";
 import prisma from "../../lib/prisma";
+import { verifyTestDatabaseIdentity } from "../../utils/testDbGuard";
 import { LogStream } from "@prisma/client";
 import {
   DeploymentWorker,
+  deploymentWorker,
   isDeploymentWorkerEnabled,
 } from "../deployment.worker";
 import { BuildLogBatcher, executeDockerBuild } from "../docker.service";
@@ -54,10 +58,17 @@ async function runPhaseBTests() {
     ENCRYPTION_KEY: process.env.ENCRYPTION_KEY,
   };
 
-  const unique = `${Date.now()}-${Math.random().toString(36).substring(2, 8)}`;
+  const unique = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
   const createdUserIds: string[] = [];
+  const createdWorkers: DeploymentWorker[] = [];
+  const trackWorker = (w: DeploymentWorker) => {
+    createdWorkers.push(w);
+    return w;
+  };
+  let execWorkspaceDirToClean: string | null = null;
 
   try {
+    await verifyTestDatabaseIdentity(prisma);
     // ------------------------------------------------------------------------
     // TEST 1: Environment Gating Matrix
     // ------------------------------------------------------------------------
@@ -149,7 +160,7 @@ async function runPhaseBTests() {
     process.env.NODE_ENV = "production";
     delete process.env.ENABLE_DEPLOYMENT_WORKER;
 
-    const apiWorker = new DeploymentWorker(`api-only-${unique}`);
+    const apiWorker = trackWorker(new DeploymentWorker(`api-only-${unique}`));
     await apiWorker.start();
     assert.strictEqual(apiWorker.stopped, true, "Worker must remain stopped in API-only mode");
     apiWorker.notify();
@@ -296,7 +307,7 @@ async function runPhaseBTests() {
       };
       // Ensure global worker gate reflects worker startup cleanly
       process.env.ENABLE_DEPLOYMENT_WORKER = "true";
-      const standaloneWorker = new DeploymentWorker(`standalone-${unique}`);
+      const standaloneWorker = trackWorker(new DeploymentWorker(`standalone-${unique}`));
       // Prevent immediate reconciler collision if SystemLock exists; use empty test project state
       const handle = await startStandaloneWorker({
         worker: standaloneWorker,
@@ -377,8 +388,8 @@ async function runPhaseBTests() {
       },
     });
 
-    const wA = new DeploymentWorker(`workerA-${unique}`);
-    const wB = new DeploymentWorker(`workerB-${unique}`);
+    const wA = trackWorker(new DeploymentWorker(`workerA-${unique}`));
+    const wB = trackWorker(new DeploymentWorker(`workerB-${unique}`));
 
     const [claimedA, claimedB] = await Promise.all([
       (wA as any).claimNextDeployment(),
@@ -413,7 +424,7 @@ async function runPhaseBTests() {
     });
 
     let abortedInsideBuild = false;
-    const buildWorker = new DeploymentWorker(`cancel-worker-${unique}`, async (_depId, _userId, opts) => {
+    const buildWorker = trackWorker(new DeploymentWorker(`cancel-worker-${unique}`, async (_depId, _userId, opts) => {
       workspaceStartedResolve();
       await new Promise<void>((_, reject) => {
         if (opts?.abortSignal?.aborted) {
@@ -429,7 +440,7 @@ async function runPhaseBTests() {
           { once: true }
         );
       });
-    });
+    }));
 
     const processPromise = buildWorker.processNext();
     await workspaceStartedPromise;
@@ -462,7 +473,6 @@ async function runPhaseBTests() {
     // TEST 6: Cross-Process Container Reconciliation Sweep
     // ------------------------------------------------------------------------
     console.log("[TEST 6/6] Verifying local reconciler cleans up containers stopped/deleted on API...");
-    await prisma.systemLock.deleteMany({ where: { key: "havn_reconciler" } }).catch(() => {});
 
     const stoppedDep = await prisma.deployment.create({
       data: {
@@ -493,12 +503,12 @@ async function runPhaseBTests() {
     });
     const deletedDepId = `deleted-${unique}`;
 
-    const reconcilerWorker = new DeploymentWorker(`reconciler-${unique}`);
+    const reconcilerWorker = trackWorker(new DeploymentWorker(`reconciler-${unique}`));
     const stoppedContainers: string[] = [];
 
     const transitioned = await reconcilerWorker.reconcileRunningDeployments(
       async () => ({ exists: true, running: true }),
-      undefined,
+      { projectId: raceProj.id },
       async () => [
         { containerName: `cloudforge-app-${stoppedDep.id}`, deploymentId: stoppedDep.id, state: "running" },
         { containerName: `cloudforge-app-${cancelledDep.id}`, deploymentId: cancelledDep.id, state: "running" },
@@ -545,14 +555,14 @@ async function runPhaseBTests() {
       },
     });
 
-    const fastWorker = new DeploymentWorker(
+    const fastWorker = trackWorker(new DeploymentWorker(
       `fast-worker-${unique}`,
       undefined,
       {
         inspectImageSize: async () => 1024 * 1024,
         inspectExposedPort: async () => 3000,
       }
-    );
+    ));
 
     let sawActiveAbortInsideFastPath = false;
     (fastWorker as any).executeStartupAndPromotion = async (
@@ -628,7 +638,7 @@ async function runPhaseBTests() {
     const cleanedOnSameWorker: string[] = [];
     await fastWorker.reconcileRunningDeployments(
       async () => ({ exists: true, running: true }),
-      undefined,
+      { projectId: fastProj.id },
       async () => [
         { containerName: `cloudforge-app-${fastDepSuccess.id}`, deploymentId: fastDepSuccess.id, state: "running" },
       ],
@@ -674,7 +684,7 @@ async function runPhaseBTests() {
         name === `cloudforge-app-${crashedDep.id}`
           ? { exists: true, running: false, exitCode: 137 }
           : { exists: true, running: true },
-      undefined,
+      { projectId: reconProj2.id },
       async () => [
         { containerName: `cloudforge-app-${remoteStoppedDep.id}`, deploymentId: remoteStoppedDep.id, state: "running" },
         { containerName: `cloudforge-app-${crashedDep.id}`, deploymentId: crashedDep.id, state: "running" },
@@ -766,6 +776,7 @@ async function runPhaseBTests() {
       },
     });
     const execWorkspaceDir = path.resolve(SCRATCH_ROOT_DIR, execBuildDep.id);
+    execWorkspaceDirToClean = execWorkspaceDir;
     const execRepoDir = path.join(execWorkspaceDir, "repo");
     fs.mkdirSync(execRepoDir, { recursive: true });
     fs.writeFileSync(path.join(execRepoDir, "Dockerfile"), "FROM alpine:latest\n");
@@ -811,15 +822,29 @@ async function runPhaseBTests() {
     console.log("  ALL PHASE B WORKER-SPLIT & SYNC REGRESSION TESTS PASSED!        ");
     console.log("==================================================================");
   } finally {
+    for (const w of createdWorkers) {
+      w.stop();
+    }
+    deploymentWorker.stop();
+    if (execWorkspaceDirToClean) {
+      fs.rmSync(execWorkspaceDirToClean, { recursive: true, force: true });
+    }
+    const ownedWorkerIds = createdWorkers.map((w) => w.workerId);
+    if (ownedWorkerIds.length > 0) {
+      await prisma.systemLock
+        .deleteMany({
+          where: { key: "havn_reconciler", holder: { in: ownedWorkerIds } },
+        })
+        .catch(() => {});
+    }
     for (const userId of createdUserIds) {
       await prisma.user.deleteMany({ where: { id: userId } }).catch(() => {});
     }
-    await prisma.systemLock.deleteMany({ where: { key: "havn_reconciler" } }).catch(() => {});
     for (const [key, val] of Object.entries(savedEnv)) {
       if (val === undefined) delete process.env[key];
       else process.env[key] = val;
     }
-    await prisma.$disconnect();
+    await prisma.$disconnect().catch(() => {});
   }
 }
 

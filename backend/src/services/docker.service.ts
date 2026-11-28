@@ -1,9 +1,10 @@
 import path from "path";
 import http from "http";
-import { spawn, spawnSync } from "child_process";
+import { spawn, spawnSync, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "child_process";
 import readline from "readline";
 import prisma from "../lib/prisma";
 import { LogStream } from "@prisma/client";
+import { allocateLogSequenceRange } from "./logSequence.service";
 import { BuildContext, assertWorkspaceBoundary, cleanupWorkspace } from "./git.service";
 import {
   DOCKER_BUILD_TIMEOUT_MS,
@@ -67,43 +68,49 @@ export const buildLock = new BuildConcurrencyLock();
  * Log Batcher ensuring monotonically increasing, gap-free, unique sequence ordering
  * per deployment across concurrently emitting stdout and stderr streams.
  */
+export const BUILD_LOG_FLUSH_INTERVAL_MS = 750;
+
 export class BuildLogBatcher {
+  public static readonly FLUSH_BATCH_THRESHOLD = 50;
   private sequence = 0;
   private queue: Array<{
     line: string;
     stream: LogStream;
     timestamp: Date;
-    sequence: number;
+    sequence?: number;
   }> = [];
+
+  public getPendingCount(): number {
+    return this.queue.length;
+  }
 
   constructor(private deploymentId: string, initialSequence = 0) {
     this.sequence = initialSequence;
   }
 
   /**
-   * Pushes a single line into the queue.
-   * Single-threaded JS event loop ensures sequence increment is strictly atomic.
+   * Pushes a single line into the queue preserving exact arrival order.
+   * Database sequence ranges are atomically allocated per flush batch.
    */
   public pushLine(rawText: string, stream: LogStream, tokenToRedact?: string): void {
     const clean = sanitizeLogOutput(rawText, tokenToRedact);
     if (!clean || clean.trim().length === 0) return;
 
-    this.sequence += 1;
     this.queue.push({
       line: clean,
       stream,
       timestamp: new Date(),
-      sequence: this.sequence,
     });
   }
 
   private inFlight: Promise<void> | null = null;
 
   /**
-   * Flushes accumulated logs to PostgreSQL in batches of 50.
+   * Flushes accumulated logs to PostgreSQL in batches of up to 50.
    * Concurrency-guarded: avoids interleaving concurrent flush calls; callers await active DB write.
-   * Failure-safe: if createMany fails, the batch is unshifted back onto the front of the queue
-   * preserving exact sequence numbers, ordering, and preventing data loss.
+   * Sequence allocation: atomically reserves contiguous sequence numbers once per queued entry.
+   * Failure-safe: if createMany fails, allocated sequence numbers remain stamped on the unshifted items
+   * so retries never duplicate or silently re-allocate committed sequence ranges.
    */
   public async flush(): Promise<void> {
     if (this.inFlight) {
@@ -112,46 +119,34 @@ export class BuildLogBatcher {
     }
     if (this.queue.length === 0) return;
 
-    const batch = this.queue.splice(0, 50);
+    const batch = this.queue.splice(0, BuildLogBatcher.FLUSH_BATCH_THRESHOLD);
     this.inFlight = (async () => {
       try {
-        const maxAttempts = 8;
-        for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-          try {
-            await prisma.buildLog.createMany({
-              data: batch.map((item) => ({
-                deploymentId: this.deploymentId,
-                line: item.line,
-                stream: item.stream,
-                sequence: item.sequence,
-                timestamp: item.timestamp,
-              })),
-            });
-            return;
-          } catch (err: any) {
-            // Rebase batch + pending queue sequences against DB max when concurrent writers (e.g., cross-process cancellation) collide
-            if (err?.code === "P2002" && attempt < maxAttempts) {
-              const maxSeqResult = await prisma.buildLog.aggregate({
-                where: { deploymentId: this.deploymentId },
-                _max: { sequence: true },
-              });
-              let nextSeq = maxSeqResult._max.sequence ?? 0;
-              for (const item of batch) {
-                nextSeq += 1;
-                item.sequence = nextSeq;
-              }
-              for (const queued of this.queue) {
-                nextSeq += 1;
-                queued.sequence = nextSeq;
-              }
-              this.sequence = nextSeq;
-              continue;
-            }
-            throw err;
+        const unallocated = batch.filter((item) => item.sequence === undefined);
+        if (unallocated.length > 0) {
+          const firstSeq = await allocateLogSequenceRange(this.deploymentId, unallocated.length);
+          if (firstSeq === null) {
+            throw new Error(
+              `Deployment ${this.deploymentId} not found while allocating BuildLog sequence range.`
+            );
           }
+          for (let i = 0; i < unallocated.length; i++) {
+            unallocated[i].sequence = firstSeq + i;
+          }
+          this.sequence = firstSeq + unallocated.length - 1;
         }
+
+        await prisma.buildLog.createMany({
+          data: batch.map((item) => ({
+            deploymentId: this.deploymentId,
+            line: item.line,
+            stream: item.stream,
+            sequence: item.sequence!,
+            timestamp: item.timestamp,
+          })),
+        });
       } catch (err) {
-        // Put the unpersisted batch back at the front of the queue
+        // Put the unpersisted batch back at the front of the queue keeping allocated sequences intact
         this.queue.unshift(...batch);
         throw err;
       } finally {
@@ -229,10 +224,15 @@ function terminateProcessTree(pid: number): void {
 
   if (process.platform === "win32") {
     try {
-      spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
+      const result = spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
         shell: false,
         windowsHide: true,
+        stdio: "ignore",
+        timeout: 5000,
       });
+      if (result.error) {
+        console.warn(`taskkill timed out or errored for PID ${pid}:`, result.error);
+      }
     } catch (e) {
       console.error(`Failed to taskkill PID ${pid}:`, e);
     }
@@ -373,6 +373,11 @@ export interface DockerBuildExecutionOptions {
   timeoutMs?: number;
   verifyDaemonOverride?: () => Promise<void>;
   inspectSizeOverride?: (tag: string) => Promise<number>;
+  spawnOverride?: (
+    command: string,
+    args: readonly string[],
+    options: SpawnOptionsWithoutStdio
+  ) => ChildProcessWithoutNullStreams;
   abortSignal?: AbortSignal;
 }
 
@@ -393,33 +398,30 @@ export async function executeDockerBuild(
   // Acquire concurrency lock
   await buildLock.acquire();
 
-  const maxSeqResult = await prisma.buildLog.aggregate({
-    where: { deploymentId },
-    _max: { sequence: true },
-  });
-  const initialSequence = maxSeqResult._max.sequence ?? 0;
-
-  const logBatcher = new BuildLogBatcher(deploymentId, initialSequence);
+  const daemonCheck = options?.verifyDaemonOverride || verifyDockerDaemon;
   const startedAt = new Date();
+  const daemonErr = await daemonCheck().then(
+    () => null,
+    (err) => err
+  );
 
-  // Periodic flush interval (every 100ms)
+  const logBatcher = new BuildLogBatcher(deploymentId);
+
+  // Periodic flush interval (750ms)
   const flushInterval = setInterval(() => {
     logBatcher.flush().catch((err) => {
       console.error("Error flushing build logs:", err);
     });
-  }, 100);
+  }, BUILD_LOG_FLUSH_INTERVAL_MS);
 
   try {
-    // 1. Verify Docker daemon responsiveness before proceeding
-    const daemonCheck = options?.verifyDaemonOverride || verifyDockerDaemon;
-    try {
-      await daemonCheck();
-    } catch (daemonErr) {
+    // 1. Handle Docker daemon responsiveness check result
+    if (daemonErr) {
       const errorMsg = sanitizeErrorMessage(daemonErr, tokenToRedact);
       logBatcher.pushLine(`[SYSTEM] Docker daemon check failed: ${errorMsg}`, LogStream.SYSTEM);
       await logBatcher.flushAll();
 
-      await prisma.deployment.update({
+      const dep = await prisma.deployment.update({
         where: { id: deploymentId },
         data: {
           status: "FAILED",
@@ -429,10 +431,10 @@ export async function executeDockerBuild(
           exitCode: 1,
           errorMessage: errorMsg,
         },
+        select: { projectId: true, createdAt: true },
       });
 
       // Update project status if relation exists
-      const dep = await prisma.deployment.findUnique({ where: { id: deploymentId }, select: { projectId: true, createdAt: true } });
       if (dep) {
         await prisma.project.updateMany({
           where: {
@@ -451,32 +453,35 @@ export async function executeDockerBuild(
     }
 
     // 2. Transition status: INITIALIZING -> BUILDING
-    await prisma.deployment.update({
+    const depRecord = await prisma.deployment.update({
       where: { id: deploymentId },
       data: {
         status: "BUILDING",
         startedAt,
         errorMessage: null,
       },
-    });
-
-    const depRecord = await prisma.deployment.findUnique({
-      where: { id: deploymentId },
       select: { projectId: true, createdAt: true },
     });
-    if (depRecord) {
-      await prisma.project.updateMany({
-        where: {
-          id: depRecord.projectId,
-          deployments: {
-            none: {
-              createdAt: { gt: depRecord.createdAt },
+
+    // Overlap project "building" update with child process execution; await before terminal project updates
+    const projectBuildingPromise: Promise<{ err?: unknown }> = depRecord
+      ? prisma.project
+          .updateMany({
+            where: {
+              id: depRecord.projectId,
+              deployments: {
+                none: {
+                  createdAt: { gt: depRecord.createdAt },
+                },
+              },
             },
-          },
-        },
-        data: { status: "building" },
-      });
-    }
+            data: { status: "building" },
+          })
+          .then(
+            () => ({}),
+            (err) => ({ err })
+          )
+      : Promise.resolve({});
 
     logBatcher.pushLine(`[SYSTEM] Starting Docker image build for tag ${imageTag}`, LogStream.SYSTEM);
     logBatcher.pushLine(`[SYSTEM] Build context: repo/ (Dockerfile: ${dockerfilePath})`, LogStream.SYSTEM);
@@ -513,9 +518,17 @@ export async function executeDockerBuild(
     let isSettled = false;
     let childPid: number | undefined;
     const timeoutMs = options?.timeoutMs ?? DOCKER_BUILD_TIMEOUT_MS;
+    const spawnFn = options?.spawnOverride || spawn;
 
     const buildPromise = new Promise<{ exitCode: number }>((resolve, reject) => {
-      const child = spawn("docker", dockerArgs, {
+      if (options?.abortSignal?.aborted) {
+        isSettled = true;
+        logBatcher.pushLine("[SYSTEM] Build cancelled by user before execution.", LogStream.SYSTEM);
+        reject(new Error("Deployment cancelled by user."));
+        return;
+      }
+
+      const child = spawnFn("docker", dockerArgs, {
         cwd: repoDir,
         env: cleanEnv,
         shell: false,
@@ -525,51 +538,87 @@ export async function executeDockerBuild(
 
       childPid = child.pid;
 
-      if (options?.abortSignal) {
-        if (options.abortSignal.aborted) {
-          isSettled = true;
-          logBatcher.pushLine("[SYSTEM] Build cancelled by user before execution.", LogStream.SYSTEM);
-          if (childPid) terminateProcessTree(childPid);
-          reject(new Error("Deployment cancelled by user."));
-          return;
+      const handleStreamLine = (line: string, stream: LogStream) => {
+        logBatcher.pushLine(line, stream, tokenToRedact);
+        if (logBatcher.getPendingCount() >= BuildLogBatcher.FLUSH_BATCH_THRESHOLD) {
+          logBatcher.flush().catch((err) => {
+            console.error("Error flushing build logs:", err);
+          });
         }
+      };
 
-        options.abortSignal.addEventListener("abort", () => {
+      const stdoutRl = child.stdout ? readline.createInterface({ input: child.stdout }) : null;
+      stdoutRl?.on("line", (line) => handleStreamLine(line, LogStream.STDOUT));
+
+      const stderrRl = child.stderr ? readline.createInterface({ input: child.stderr }) : null;
+      stderrRl?.on("line", (line) => handleStreamLine(line, LogStream.STDERR));
+
+      let timer: NodeJS.Timeout | undefined;
+      let onAbort: (() => void) | undefined;
+
+      const cleanupResources = (destroyStreams: boolean) => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        if (options?.abortSignal && onAbort) {
+          options.abortSignal.removeEventListener("abort", onAbort);
+        }
+        stdoutRl?.close();
+        stderrRl?.close();
+        if (destroyStreams) {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+        }
+      };
+
+      const terminateChild = () => {
+        if (childPid) {
+          terminateProcessTree(childPid);
+        } else {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // ignore if mock or already exited
+          }
+        }
+      };
+
+      if (options?.abortSignal) {
+        onAbort = () => {
           if (!isSettled) {
             isSettled = true;
+            cleanupResources(true);
             logBatcher.pushLine("[SYSTEM] Build process cancelled by user. Terminating...", LogStream.SYSTEM);
-            if (childPid) terminateProcessTree(childPid);
+            terminateChild();
             reject(new Error("Deployment cancelled by user."));
           }
-        });
+        };
+        options.abortSignal.addEventListener("abort", onAbort, { once: true });
       }
 
-      const stdoutRl = readline.createInterface({ input: child.stdout });
-      stdoutRl.on("line", (line) => {
-        logBatcher.pushLine(line, LogStream.STDOUT, tokenToRedact);
-      });
-
-      const stderrRl = readline.createInterface({ input: child.stderr });
-      stderrRl.on("line", (line) => {
-        logBatcher.pushLine(line, LogStream.STDERR, tokenToRedact);
-      });
-
-      const timer = setTimeout(() => {
+      timer = setTimeout(() => {
         if (!isSettled) {
           isSettled = true;
+          cleanupResources(true);
           logBatcher.pushLine(
             `[SYSTEM] Build process timed out after ${Math.round(timeoutMs / 1000)} seconds. Terminating...`,
             LogStream.SYSTEM
           );
-          if (childPid) terminateProcessTree(childPid);
+          terminateChild();
           reject(new Error(`Docker build timed out after ${Math.round(timeoutMs / 1000)} seconds.`));
         }
       }, timeoutMs);
 
+      if (options?.abortSignal?.aborted && onAbort) {
+        onAbort();
+        return;
+      }
+
       child.on("error", (err) => {
         if (!isSettled) {
           isSettled = true;
-          clearTimeout(timer);
+          cleanupResources(true);
           reject(new Error(`Failed to spawn Docker build process: ${sanitizeErrorMessage(err, tokenToRedact)}`));
         }
       });
@@ -577,7 +626,7 @@ export async function executeDockerBuild(
       child.on("close", (code) => {
         if (!isSettled) {
           isSettled = true;
-          clearTimeout(timer);
+          cleanupResources(false);
           resolve({ exitCode: code ?? -1 });
         }
       });
@@ -587,23 +636,20 @@ export async function executeDockerBuild(
     try {
       const res = await buildPromise;
       exitCode = res.exitCode;
+      const projBuildRes = await projectBuildingPromise;
+      if (projBuildRes.err) throw projBuildRes.err;
     } catch (procErr: any) {
       const completedAt = new Date();
       const durationMs = completedAt.getTime() - startedAt.getTime();
       const sanitizedErr = sanitizeErrorMessage(procErr, tokenToRedact);
 
-      await logBatcher.flushAll();
+      await Promise.all([logBatcher.flushAll(), projectBuildingPromise]);
 
       const isCancelled = options?.abortSignal?.aborted || sanitizedErr.includes("cancelled by user");
 
-      const current = await prisma.deployment.findUnique({
-        where: { id: deploymentId },
-        select: { status: true },
-      });
-
-      if (current?.status !== "CANCELLED") {
-        await prisma.deployment.update({
-          where: { id: deploymentId },
+      await Promise.all([
+        prisma.deployment.updateMany({
+          where: { id: deploymentId, status: { not: "CANCELLED" } },
           data: {
             status: isCancelled ? "CANCELLED" : "FAILED",
             completedAt,
@@ -611,22 +657,21 @@ export async function executeDockerBuild(
             exitCode: isCancelled ? 130 : 1,
             errorMessage: sanitizedErr,
           },
-        });
-      }
-
-      if (depRecord) {
-        await prisma.project.updateMany({
-          where: {
-            id: depRecord.projectId,
-            deployments: {
-              none: {
-                createdAt: { gt: depRecord.createdAt },
+        }),
+        depRecord
+          ? prisma.project.updateMany({
+              where: {
+                id: depRecord.projectId,
+                deployments: {
+                  none: {
+                    createdAt: { gt: depRecord.createdAt },
+                  },
+                },
               },
-            },
-          },
-          data: { status: isCancelled ? "cancelled" : "failed" },
-        });
-      }
+              data: { status: isCancelled ? "cancelled" : "failed" },
+            })
+          : Promise.resolve(),
+      ]);
 
       throw new Error(sanitizedErr);
     }

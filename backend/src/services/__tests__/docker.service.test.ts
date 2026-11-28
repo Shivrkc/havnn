@@ -1,13 +1,17 @@
+import "../../utils/setupTestEnv";
 import assert from "assert";
+import crypto from "crypto";
 import path from "path";
 import fs from "fs";
+import { spawn } from "child_process";
 import prisma from "../../lib/prisma";
+import { verifyTestDatabaseIdentity } from "../../utils/testDbGuard";
 import {
   executeDockerBuild,
-  verifyDockerDaemon,
   inspectDockerImageSize,
   deleteDockerImage,
   BuildLogBatcher,
+  BUILD_LOG_FLUSH_INTERVAL_MS,
 } from "../docker.service";
 import { BuildContext } from "../git.service";
 import { MAX_IMAGE_SIZE_BYTES, SCRATCH_ROOT_DIR } from "../../constants/build.constants";
@@ -18,22 +22,28 @@ async function runTests() {
   console.log("  PHASE 1.3 DOCKER BUILD ENGINE: FOCUSED SECURITY VERIFICATION    ");
   console.log("==================================================================\n");
 
-  // Create shared test user & project in PostgreSQL
-  const testUser = await prisma.user.create({
-    data: {
-      name: "Docker Verification User",
-      email: `docker-verify-${Date.now()}@example.com`,
-    },
-  });
-
-  const testProject = await prisma.project.create({
-    data: {
-      name: "docker-verify-proj",
-      userId: testUser.id,
-    },
-  });
+  const runId = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
+  const createdImageTags = new Set<string>();
+  let testUser: any;
+  let testProject: any;
 
   try {
+    await verifyTestDatabaseIdentity(prisma);
+
+    // Create shared test user & project in PostgreSQL
+    testUser = await prisma.user.create({
+      data: {
+        name: "Docker Verification User",
+        email: `docker-verify-${runId}@example.com`,
+      },
+    });
+
+    testProject = await prisma.project.create({
+      data: {
+        name: `docker-verify-proj-${runId}`,
+        userId: testUser.id,
+      },
+    });
     // ----------------------------------------------------------------
     // TEST 1: TIMEOUT HANDLING
     // ----------------------------------------------------------------
@@ -71,14 +81,51 @@ async function runTests() {
         imageTag: timeoutTag,
       };
 
-      const startTime = Date.now();
+      let spawnedPid: number | undefined;
+      let spawnedAt = 0;
+      let childClosedPromise: Promise<number> | undefined;
       await assert.rejects(
-        async () => executeDockerBuild(timeoutContext, undefined, { timeoutMs: 1500 }),
+        async () =>
+          executeDockerBuild(timeoutContext, undefined, {
+            timeoutMs: 1500,
+            verifyDaemonOverride: async () => {},
+            spawnOverride: (_command, _args, opts) => {
+              spawnedAt = Date.now();
+              const child = spawn(
+                process.execPath,
+                ["-e", "setInterval(() => {}, 1000)"],
+                {
+                  cwd: opts.cwd,
+                  env: opts.env,
+                  shell: false,
+                  windowsHide: true,
+                  detached: opts.detached,
+                }
+              );
+              spawnedPid = child.pid;
+              childClosedPromise = new Promise<number>((resolve) => {
+                child.once("close", () => resolve(Date.now()));
+              });
+              return child;
+            },
+          }),
         /Docker build timed out/
       );
-      const elapsed = Date.now() - startTime;
+      assert.ok(spawnedAt > 0 && childClosedPromise, "Timeout child process must be spawned and tracked");
+      const childClosedAt = await childClosedPromise;
+      const elapsed = childClosedAt - spawnedAt;
 
-      // Verify execution aborted in ~1.5s (not 10 minutes or 10 seconds)
+      // Verify the timed-out child process was actually terminated by the OS process-tree killer
+      assert.ok(spawnedPid && spawnedPid > 0, "Spawned child process PID must be captured");
+      let childStillAlive = true;
+      try {
+        process.kill(spawnedPid, 0);
+      } catch {
+        childStillAlive = false;
+      }
+      assert.strictEqual(childStillAlive, false, `Timed-out child process (PID ${spawnedPid}) must be terminated`);
+
+      // Verify build process aborted and closed near the 1.5s timeout threshold (excluding DB round-trip latency)
       assert.ok(elapsed < 6000, `Build should abort near timeout threshold (took ${elapsed}ms)`);
 
       // Verify Deployment state in DB
@@ -369,6 +416,7 @@ async function runTests() {
       );
 
       const successTag = `cloudforge/deployment-${successDeployment.id}:retained`;
+      createdImageTags.add(successTag);
       const successContext: BuildContext = {
         deploymentId: successDeployment.id,
         workspaceDir: successWorkspace,
@@ -555,9 +603,105 @@ async function runTests() {
         cp.spawn = originalSpawn;
       }
     }
+
+    // ----------------------------------------------------------------
+    // TEST 10: BATCHER FLUSH CADENCE & 50-ENTRY THRESHOLD FLUSH
+    // ----------------------------------------------------------------
+    console.log("[TEST 10/10] BuildLogBatcher Flush Interval & 50-Entry Immediate Flush");
+    {
+      assert(
+        BUILD_LOG_FLUSH_INTERVAL_MS >= 500 && BUILD_LOG_FLUSH_INTERVAL_MS <= 1000,
+        `BUILD_LOG_FLUSH_INTERVAL_MS (${BUILD_LOG_FLUSH_INTERVAL_MS}ms) must be within 500-1000ms`
+      );
+      assert.strictEqual(BuildLogBatcher.FLUSH_BATCH_THRESHOLD, 50);
+
+      const batchDeployment = await prisma.deployment.create({
+        data: {
+          projectId: testProject.id,
+          repositoryName: "test/repo-batch-threshold",
+          repositoryUrl: "https://github.com/test/repo-batch-threshold",
+          branch: "main",
+          status: "BUILDING",
+        },
+      });
+      const ws = path.resolve(SCRATCH_ROOT_DIR, batchDeployment.id);
+      const repo = path.join(ws, "repo");
+      await fs.promises.mkdir(repo, { recursive: true });
+      await fs.promises.writeFile(path.join(repo, "Dockerfile"), "FROM alpine:latest\n");
+
+      const ctx: BuildContext = {
+        deploymentId: batchDeployment.id,
+        workspaceDir: ws,
+        repoDir: repo,
+        dockerfilePath: "Dockerfile",
+        commitSha: "3333333333333333333333333333333333333333",
+        commitMsg: "Batch threshold test",
+        commitAuthor: "Tester <test@example.com>",
+        imageTag: `cloudforge/deployment-${batchDeployment.id}:batch`,
+      };
+
+      const origCreateMany = prisma.buildLog.createMany.bind(prisma.buildLog);
+      const batchSizes: number[] = [];
+      (prisma.buildLog as any).createMany = async (args: any) => {
+        if (Array.isArray(args?.data)) {
+          batchSizes.push(args.data.length);
+        }
+        return origCreateMany(args);
+      };
+
+      try {
+        await executeDockerBuild(ctx, undefined, {
+          verifyDaemonOverride: async () => {},
+          inspectSizeOverride: async () => 512,
+          spawnOverride: (_cmd, _args, opts) =>
+            spawn(
+              process.execPath,
+              [
+                "-e",
+                "for(let i=1;i<=60;i++) console.log('burst-line-'+i); setTimeout(()=>process.exit(0), 60);",
+              ],
+              {
+                cwd: opts.cwd,
+                env: opts.env,
+                shell: false,
+                windowsHide: true,
+                detached: opts.detached,
+              }
+            ),
+        });
+
+        assert(
+          batchSizes.includes(50),
+          `Expected immediate 50-entry batch flush during 60-line burst; observed batch sizes: ${JSON.stringify(batchSizes)}`
+        );
+        const totalPersisted = await prisma.buildLog.count({
+          where: { deploymentId: batchDeployment.id },
+        });
+        assert(totalPersisted >= 62, `Expected >= 62 logs persisted (60 stdout + system logs), got ${totalPersisted}`);
+        console.log(`   ✓ 50-entry threshold immediate flush & ${BUILD_LOG_FLUSH_INTERVAL_MS}ms cadence verified (batches: ${JSON.stringify(batchSizes)})\n`);
+      } finally {
+        (prisma.buildLog as any).createMany = origCreateMany;
+        await fs.promises.rm(ws, { recursive: true, force: true }).catch(() => {});
+        await prisma.deployment.deleteMany({ where: { id: batchDeployment.id } }).catch(() => {});
+      }
+    }
   } finally {
-    // Clean up test database records
-    await prisma.user.delete({ where: { id: testUser.id } });
+    for (const tag of createdImageTags) {
+      await deleteDockerImage(tag).catch(() => {});
+    }
+    try {
+      if (testProject?.id) {
+        await prisma.buildLog.deleteMany({ where: { deployment: { projectId: testProject.id } } });
+        await prisma.deployment.deleteMany({ where: { projectId: testProject.id } });
+        await prisma.project.deleteMany({ where: { id: testProject.id } });
+      }
+      if (testUser?.id) {
+        await prisma.user.deleteMany({ where: { id: testUser.id } });
+      }
+    } catch (cleanupErr) {
+      console.warn("Cleanup warning:", cleanupErr);
+    }
+    await prisma.$disconnect().catch(() => {});
   }
 
   console.log("==================================================================");

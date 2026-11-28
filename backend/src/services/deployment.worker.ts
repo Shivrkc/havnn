@@ -3,6 +3,7 @@ import fs from "fs";
 import prisma from "../lib/prisma";
 import { LogStream, Deployment, DeploymentStatus } from "@prisma/client";
 import { prepareDeploymentWorkspace } from "./deployment.service";
+import { allocateLogSequence } from "./logSequence.service";
 import {
   executeDockerBuild,
   deleteDockerImage,
@@ -228,48 +229,36 @@ export class DeploymentWorker {
   }
 
   /**
-   * Atomically claims the oldest QUEUED deployment using PostgreSQL row-locking.
+   * Atomically claims the oldest QUEUED deployment using PostgreSQL CTE + row-locking.
    */
   public async claimNextDeployment(): Promise<Deployment | null> {
     if (this.isExecutionDisabled()) {
       return null;
     }
 
-    return await prisma.$transaction(async (tx) => {
-      if (this.isExecutionDisabled()) {
-        return null;
-      }
-
-      const candidates = await tx.$queryRaw<Array<{ id: string }>>`
+    const updatedRows = await prisma.$queryRaw<Deployment[]>`
+      WITH next_deployment AS (
         SELECT "id"
         FROM "Deployment"
         WHERE "status" = 'QUEUED'::"DeploymentStatus"
         ORDER BY "updatedAt" ASC, "createdAt" ASC
         LIMIT 1
-        FOR UPDATE SKIP LOCKED;
-      `;
+        FOR UPDATE SKIP LOCKED
+      )
+      UPDATE "Deployment" AS d
+      SET
+        "status" = 'INITIALIZING'::"DeploymentStatus",
+        "startedAt" = NOW(),
+        "workerId" = ${this.workerId},
+        "heartbeatAt" = NOW(),
+        "updatedAt" = NOW()
+      FROM next_deployment
+      WHERE d."id" = next_deployment."id"
+        AND d."status" = 'QUEUED'::"DeploymentStatus"
+      RETURNING d.*;
+    `;
 
-      if (!candidates || candidates.length === 0) {
-        return null;
-      }
-
-      const candidateId = candidates[0].id;
-
-      const updatedRows = await tx.$queryRaw<Deployment[]>`
-        UPDATE "Deployment"
-        SET 
-          "status" = 'INITIALIZING'::"DeploymentStatus",
-          "startedAt" = NOW(),
-          "workerId" = ${this.workerId},
-          "heartbeatAt" = NOW(),
-          "updatedAt" = NOW()
-        WHERE "id" = ${candidateId}
-          AND "status" = 'QUEUED'::"DeploymentStatus"
-        RETURNING *;
-      `;
-
-      return updatedRows[0] || null;
-    });
+    return updatedRows[0] || null;
   }
 
   /**
@@ -429,7 +418,7 @@ export class DeploymentWorker {
           await this.appendSystemLog(deploymentId, `[SYSTEM] Image ${buildContext.imageTag} built successfully.`);
 
           // Determine internal HTTP port from image EXPOSE metadata or default to 3000
-          const internalPort = await inspectImageExposedPort(buildContext.imageTag);
+          const internalPort = await this.inspectExposedPortFn(buildContext.imageTag);
 
           await this.executeStartupAndPromotion(
             deploymentId,
@@ -510,6 +499,7 @@ export class DeploymentWorker {
     }
 
     if (
+      dep.status === "BUILT" ||
       dep.status === "RUNNING" ||
       dep.status === "STOPPED" ||
       dep.status === "CRASHED" ||
@@ -580,6 +570,7 @@ export class DeploymentWorker {
       success: current?.status === "CANCELLED",
       notFound: false,
       isTerminal:
+        current?.status === "BUILT" ||
         current?.status === "RUNNING" ||
         current?.status === "STOPPED" ||
         current?.status === "CRASHED" ||
@@ -951,31 +942,19 @@ export class DeploymentWorker {
 
   public async appendSystemLog(deploymentId: string, line: string): Promise<void> {
     try {
-      const maxAttempts = 8;
-      for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-        try {
-          const maxSeqResult = await prisma.buildLog.aggregate({
-            where: { deploymentId },
-            _max: { sequence: true },
-          });
-          const nextSequence = (maxSeqResult._max.sequence ?? 0) + 1;
-
-          await prisma.buildLog.create({
-            data: {
-              deploymentId,
-              line,
-              stream: LogStream.SYSTEM,
-              sequence: nextSequence,
-            },
-          });
-          return;
-        } catch (err: any) {
-          if (err?.code === "P2002" && attempt < maxAttempts) {
-            continue;
-          }
-          throw err;
-        }
+      const sequence = await allocateLogSequence(deploymentId);
+      if (sequence === null) {
+        return;
       }
+
+      await prisma.buildLog.create({
+        data: {
+          deploymentId,
+          line,
+          stream: LogStream.SYSTEM,
+          sequence,
+        },
+      });
     } catch {
       // Logging should never crash pipeline execution
     }
@@ -1111,7 +1090,7 @@ export class DeploymentWorker {
       }
 
       return { promoted: true, alreadyTerminal: false, retiredIds };
-    });
+    }, { maxWait: 5000 });
 
     if (!promotion.promoted) {
       // Clean up candidate container without disturbing active live deployment

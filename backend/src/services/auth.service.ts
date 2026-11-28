@@ -10,6 +10,7 @@ import {
 } from "../utils/emailVerification";
 import * as emailService from "./email.service";
 import { encryptToken } from "../utils/crypto";
+import { assertSafeTestDatabaseConfigured } from "../utils/testDbGuard";
 import axios from "axios";
 
 interface RegisterData {
@@ -871,12 +872,35 @@ export const validateOAuthState = async (
   return true;
 };
 
-export const clearOAuthStateStore = async (): Promise<void> => {
-  oauthStateStore.clear();
+function hashOAuthTokens(rawTokens: string[]): string[] {
+  return rawTokens
+    .filter((token): token is string => typeof token === "string" && token.length > 0)
+    .map((token) => crypto.createHash("sha256").update(token).digest("hex"));
+}
+
+export const clearOAuthStateStore = async (rawStates: string[]): Promise<void> => {
+  assertSafeTestDatabaseConfigured();
+  if (!Array.isArray(rawStates)) {
+    throw new Error("Refusing unscoped global OAuth state cleanup; pass tracked test tokens.");
+  }
+
+  const stateHashes = hashOAuthTokens(rawStates);
+  for (const hash of stateHashes) {
+    oauthStateStore.delete(hash);
+  }
+
+  if (stateHashes.length === 0) {
+    return;
+  }
+
   try {
-    await prisma.oAuthState.deleteMany({});
+    await prisma.oAuthState.deleteMany({
+      where: {
+        stateHash: { in: stateHashes },
+      },
+    });
   } catch (e) {
-    // ignore
+    // ignore fallback when DB is unavailable in unit tests
   }
 };
 
@@ -983,11 +1007,28 @@ export const consumeOAuthExchangeCode = async (
   }
 };
 
-export const clearOAuthExchangeStore = async (): Promise<void> => {
-  oauthExchangeStore.clear();
+export const clearOAuthExchangeStore = async (rawCodes: string[]): Promise<void> => {
+  assertSafeTestDatabaseConfigured();
+  if (!Array.isArray(rawCodes)) {
+    throw new Error("Refusing unscoped global OAuth exchange cleanup; pass tracked test codes.");
+  }
+
+  const codeHashes = hashOAuthTokens(rawCodes);
+  for (const hash of codeHashes) {
+    oauthExchangeStore.delete(hash);
+  }
+
+  if (codeHashes.length === 0) {
+    return;
+  }
+
   try {
-    await prisma.oAuthExchange.deleteMany({});
+    await prisma.oAuthExchange.deleteMany({
+      where: {
+        codeHash: { in: codeHashes },
+      },
+    });
   } catch (e) {
-    // ignore
+    // ignore fallback when DB is unavailable in unit tests
   }
 };

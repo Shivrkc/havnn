@@ -1,11 +1,14 @@
+import "../../utils/setupTestEnv";
 import assert from "assert";
+import crypto from "crypto";
 import path from "path";
 import fs from "fs";
 import prisma from "../../lib/prisma";
-import { DeploymentWorker, syncProjectStatus } from "../deployment.worker";
+import { verifyTestDatabaseIdentity } from "../../utils/testDbGuard";
+import { DeploymentWorker, deploymentWorker, syncProjectStatus } from "../deployment.worker";
 import { encryptToken } from "../../utils/crypto";
 import { SCRATCH_ROOT_DIR } from "../../constants/build.constants";
-import { LogStream, DeploymentStatus } from "@prisma/client";
+import { LogStream } from "@prisma/client";
 import { deleteDockerImage } from "../docker.service";
 
 async function runTests() {
@@ -13,60 +16,75 @@ async function runTests() {
   console.log("  PHASE 1.4: DEPLOYMENT EXECUTION PIPELINE VERIFICATION SUITE     ");
   console.log("==================================================================\n");
 
-  // Create test users in database
-  const userA = await prisma.user.create({
-    data: {
-      name: "User A",
-      email: `user-a-${Date.now()}@example.com`,
-    },
-  });
+  const runId = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
+  deploymentWorker.stop();
+  const activeWorkers: DeploymentWorker[] = [];
+  const trackWorker = (w: DeploymentWorker) => {
+    activeWorkers.push(w);
+    return w;
+  };
+  const createdImageTags = new Set<string>();
 
-  const userB = await prisma.user.create({
-    data: {
-      name: "User B",
-      email: `user-b-${Date.now()}@example.com`,
-    },
-  });
-
-  // Connect GitHub account to User A
-  const fakeToken = "ghp_pipelineTestingToken1234567890123456";
-  await prisma.githubAccount.create({
-    data: {
-      userId: userA.id,
-      githubUserId: `gh-${Date.now()}`,
-      githubUsername: "testusera",
-      accessToken: encryptToken(fakeToken),
-      scope: "repo,read:user",
-    },
-  });
-
-  // Create projects
-  const projectA = await prisma.project.create({
-    data: {
-      name: "Project A",
-      userId: userA.id,
-      repositoryName: "testusera/repo-a",
-      repositoryUrl: "https://github.com/testusera/repo-a",
-      branch: "main",
-      status: "idle",
-    },
-  });
-
-  const projectB = await prisma.project.create({
-    data: {
-      name: "Project B",
-      userId: userB.id,
-      repositoryName: "testuserb/repo-b",
-      repositoryUrl: "https://github.com/testuserb/repo-b",
-      branch: "main",
-      status: "idle",
-    },
-  });
-
-  const worker = new DeploymentWorker("test-worker-1");
-  await worker.recoverStaleDeployments();
+  let userA: any;
+  let userB: any;
+  let projectA: any;
+  let projectB: any;
 
   try {
+    await verifyTestDatabaseIdentity(prisma);
+
+    // Create test users in database
+    userA = await prisma.user.create({
+      data: {
+        name: "User A",
+        email: `user-a-${runId}@example.com`,
+      },
+    });
+
+    userB = await prisma.user.create({
+      data: {
+        name: "User B",
+        email: `user-b-${runId}@example.com`,
+      },
+    });
+
+    // Connect GitHub account to User A
+    const fakeToken = "ghp_pipelineTestingToken1234567890123456";
+    await prisma.githubAccount.create({
+      data: {
+        userId: userA.id,
+        githubUserId: `gh-${runId}`,
+        githubUsername: `testusera-${runId}`,
+        accessToken: encryptToken(fakeToken),
+        scope: "repo,read:user",
+      },
+    });
+
+    // Create projects
+    projectA = await prisma.project.create({
+      data: {
+        name: `Project A-${runId}`,
+        userId: userA.id,
+        repositoryName: "testusera/repo-a",
+        repositoryUrl: "https://github.com/testusera/repo-a",
+        branch: "main",
+        status: "idle",
+      },
+    });
+
+    projectB = await prisma.project.create({
+      data: {
+        name: `Project B-${runId}`,
+        userId: userB.id,
+        repositoryName: "testuserb/repo-b",
+        repositoryUrl: "https://github.com/testuserb/repo-b",
+        branch: "main",
+        status: "idle",
+      },
+    });
+
+    const worker = trackWorker(new DeploymentWorker(`test-worker-1-${runId}`));
+    await worker.recoverStaleDeployments();
     // ----------------------------------------------------------------
     // TEST 1: DEPLOYMENT CREATION & OWNERSHIP VALIDATION
     // ----------------------------------------------------------------
@@ -188,8 +206,10 @@ async function runTests() {
         },
       });
 
-      const worker1 = new DeploymentWorker("worker-instance-1");
-      const worker2 = new DeploymentWorker("worker-instance-2");
+      const workerId1 = `worker-instance-1-${runId}`;
+      const workerId2 = `worker-instance-2-${runId}`;
+      const worker1 = trackWorker(new DeploymentWorker(workerId1));
+      const worker2 = trackWorker(new DeploymentWorker(workerId2));
 
       // Concurrently attempt to claim the same queued deployment
       const [claim1, claim2] = await Promise.all([
@@ -205,7 +225,8 @@ async function runTests() {
       assert.strictEqual(loser, null, "The second worker must receive null due to row lock");
       assert.strictEqual(winner.id, queuedDep.id);
       assert.strictEqual(winner.status, "INITIALIZING");
-      assert.ok(winner.workerId === "worker-instance-1" || winner.workerId === "worker-instance-2");
+      assert.ok(winner.workerId === workerId1 || winner.workerId === workerId2,
+        `winner.workerId "${winner.workerId}" must be one of the two competing workers`);
       assert.ok(winner.heartbeatAt !== null, "heartbeatAt must be initialized upon claim");
 
       await prisma.deployment.delete({ where: { id: queuedDep.id } });
@@ -257,7 +278,11 @@ async function runTests() {
       const updatedStale = await prisma.deployment.findUnique({ where: { id: staleDep.id } });
       assert.strictEqual(updatedStale?.status, "FAILED");
       assert.strictEqual(updatedStale?.exitCode, 1);
-      assert.ok(updatedStale?.errorMessage?.includes("Deployment abandoned"));
+      assert.ok(
+        updatedStale?.errorMessage?.includes("abandoned") &&
+          updatedStale?.errorMessage?.includes("lease expiration"),
+        `errorMessage must describe a stale lease abandonment; got: "${updatedStale?.errorMessage}"`
+      );
 
       // Check workspace cleaned
       assert.strictEqual(fs.existsSync(staleWorkspace), false, "Stale workspace must be purged on recovery");
@@ -399,15 +424,16 @@ async function runTests() {
         },
       });
 
-      const testWorker = new DeploymentWorker("test-worker-e2e", async (depId) => {
+      const testWorker = trackWorker(new DeploymentWorker(`test-worker-e2e-${runId}`, async (depId) => {
         const wsDir = path.resolve(SCRATCH_ROOT_DIR, depId);
         const rDir = path.join(wsDir, "repo");
         await fs.promises.mkdir(rDir, { recursive: true });
         await fs.promises.writeFile(
           path.join(rDir, "Dockerfile"),
-          "FROM hello-world:latest\nCMD [\"echo\", \"pipeline-success\"]\n"
+          "FROM alpine:latest\nCMD [\"echo\", \"pipeline-success\"]\n"
         );
         const tag = `cloudforge/deployment-${depId}:e2etest`;
+        createdImageTags.add(tag);
         await prisma.deployment.update({
           where: { id: depId },
           data: { commitSha: "1111111111111111111111111111111111111111", imageTag: tag },
@@ -422,7 +448,11 @@ async function runTests() {
           commitAuthor: "Tester <test@example.com>",
           imageTag: tag,
         };
-      });
+      }, { inspectExposedPort: async () => 3000 }));
+
+      // Stub out container startup so the test asserts at the BUILT boundary without
+      // attempting to run a container that exits immediately (echo pipeline-success).
+      (testWorker as any).executeStartupAndPromotion = async () => ({ success: false, promoted: false });
 
       const workspaceDir = path.resolve(SCRATCH_ROOT_DIR, testDep.id);
 
@@ -466,13 +496,13 @@ async function runTests() {
         },
       });
 
-      const failWorker = new DeploymentWorker("test-worker-fail", async (depId) => {
+      const failWorker = trackWorker(new DeploymentWorker(`test-worker-fail-${runId}`, async (depId) => {
         const wsDir = path.resolve(SCRATCH_ROOT_DIR, depId);
         const rDir = path.join(wsDir, "repo");
         await fs.promises.mkdir(rDir, { recursive: true });
         await fs.promises.writeFile(
           path.join(rDir, "Dockerfile"),
-          "FROM hello-world:latest\nRUN non-existent-command-xyz-fail\n"
+          "FROM alpine:latest\nRUN false\n"
         );
         const tag = `cloudforge/deployment-${depId}:failtest`;
         await prisma.deployment.update({
@@ -489,7 +519,7 @@ async function runTests() {
           commitAuthor: "Tester <test@example.com>",
           imageTag: tag,
         };
-      });
+      }));
 
       const workspaceDir = path.resolve(SCRATCH_ROOT_DIR, failDep.id);
 
@@ -538,7 +568,7 @@ async function runTests() {
         },
       });
 
-      const faultWorker = new DeploymentWorker("test-worker-fault", async (depId) => {
+      const faultWorker = trackWorker(new DeploymentWorker(`test-worker-fault-${runId}`, async (depId) => {
         if (depId === badDep.id) {
           throw new Error("Simulated repository clone crash.");
         }
@@ -547,9 +577,10 @@ async function runTests() {
         await fs.promises.mkdir(rDir, { recursive: true });
         await fs.promises.writeFile(
           path.join(rDir, "Dockerfile"),
-          "FROM hello-world:latest\nCMD [\"echo\", \"good\"]\n"
+          "FROM alpine:latest\nCMD [\"echo\", \"good\"]\n"
         );
         const tag = `cloudforge/deployment-${depId}:goodtest`;
+        createdImageTags.add(tag);
         await prisma.deployment.update({
           where: { id: depId },
           data: { commitSha: "3333333333333333333333333333333333333333", imageTag: tag },
@@ -564,7 +595,11 @@ async function runTests() {
           commitAuthor: "Tester <test@example.com>",
           imageTag: tag,
         };
-      });
+      }, { inspectExposedPort: async () => 3000 }));
+
+      // Stub out container startup so the test asserts at the BUILT boundary without
+      // attempting to run a container that exits immediately.
+      (faultWorker as any).executeStartupAndPromotion = async () => ({ success: false, promoted: false });
 
       // Trigger processing
       await faultWorker.processNext();
@@ -669,14 +704,321 @@ async function runTests() {
       await prisma.deployment.delete({ where: { id: depA.id } });
       console.log("   ✓ Cross-user reading and cancellation rejected\n");
     }
+
+    // ----------------------------------------------------------------
+    // TEST 13: N-WAY CONCURRENT WORKER CLAIM, FIFO ORDERING & EMPTY QUEUE
+    // ----------------------------------------------------------------
+    console.log("[TEST 13] N-Way (8x) Concurrent Worker Claim, FIFO Ordering & Empty Queue");
+    {
+      const createdTest13Ids: string[] = [];
+      const burstWorkers = Array.from({ length: 8 }, (_, idx) =>
+        trackWorker(new DeploymentWorker(`nway-worker-${idx}-${runId}`))
+      );
+      const burstWorkerIds = new Set(burstWorkers.map((w) => w.workerId));
+
+      try {
+        // 13a. 8 concurrent workers racing for 1 QUEUED deployment
+        const singleQueued = await prisma.deployment.create({
+          data: {
+            projectId: projectA.id,
+            status: "QUEUED",
+            repositoryName: projectA.repositoryName!,
+            repositoryUrl: projectA.repositoryUrl!,
+            branch: `nway-single-${runId}`,
+          },
+        });
+        createdTest13Ids.push(singleQueued.id);
+
+        const singleResults = await Promise.all(
+          burstWorkers.map((w) => w.claimNextDeployment())
+        );
+        const singleWinners = singleResults.filter((r): r is NonNullable<typeof r> => r !== null);
+        const singleNulls = singleResults.filter((r) => r === null);
+
+        assert.strictEqual(singleWinners.length, 1, "Exactly 1 worker must claim the single QUEUED deployment");
+        assert.strictEqual(singleNulls.length, 7, "Remaining 7 workers must receive null");
+        assert.strictEqual(singleWinners[0].id, singleQueued.id);
+        assert.strictEqual(singleWinners[0].status, "INITIALIZING");
+        assert.ok(singleWinners[0].startedAt !== null, "startedAt must be set on claim");
+        assert.ok(singleWinners[0].heartbeatAt !== null, "heartbeatAt must be set on claim");
+        assert.ok(
+          singleWinners[0].workerId && burstWorkerIds.has(singleWinners[0].workerId),
+          `Claimed workerId "${singleWinners[0].workerId}" must match one of the 8 workers`
+        );
+
+        const persistedSingle = await prisma.deployment.findUnique({ where: { id: singleQueued.id } });
+        assert.strictEqual(persistedSingle?.status, "INITIALIZING");
+        assert.strictEqual(persistedSingle?.workerId, singleWinners[0].workerId);
+
+        await prisma.deployment.delete({ where: { id: singleQueued.id } });
+
+        // 13b. 8 concurrent workers racing for 10 FIFO-ordered QUEUED deployments
+        const baseMs = Date.now() - 120_000;
+        const queuedBatch = [];
+        for (let i = 0; i < 8; i++) {
+          const ts = new Date(baseMs + i * 1000);
+          const dep = await prisma.deployment.create({
+            data: {
+              projectId: projectA.id,
+              status: "QUEUED",
+              repositoryName: projectA.repositoryName!,
+              repositoryUrl: projectA.repositoryUrl!,
+              branch: `nway-fifo-${i}-${runId}`,
+              createdAt: ts,
+              updatedAt: ts,
+            },
+          });
+          queuedBatch.push(dep);
+          createdTest13Ids.push(dep.id);
+        }
+
+        // Tie-breaker rows: same updatedAt, distinct createdAt
+        const sharedUpdatedAt = new Date(baseMs + 20_000);
+        const tieEarlierCreated = await prisma.deployment.create({
+          data: {
+            projectId: projectB.id,
+            status: "QUEUED",
+            repositoryName: projectB.repositoryName!,
+            repositoryUrl: projectB.repositoryUrl!,
+            branch: `nway-tie-early-${runId}`,
+            createdAt: new Date(baseMs + 15_000),
+            updatedAt: sharedUpdatedAt,
+          },
+        });
+        createdTest13Ids.push(tieEarlierCreated.id);
+
+        const tieLaterCreated = await prisma.deployment.create({
+          data: {
+            projectId: projectB.id,
+            status: "QUEUED",
+            repositoryName: projectB.repositoryName!,
+            repositoryUrl: projectB.repositoryUrl!,
+            branch: `nway-tie-late-${runId}`,
+            createdAt: new Date(baseMs + 18_000),
+            updatedAt: sharedUpdatedAt,
+          },
+        });
+        createdTest13Ids.push(tieLaterCreated.id);
+
+        const batchResults = await Promise.all(
+          burstWorkers.map((w) => w.claimNextDeployment())
+        );
+        const batchWinners = batchResults.filter((r): r is NonNullable<typeof r> => r !== null);
+        assert.strictEqual(batchWinners.length, 8, "All 8 concurrent workers must claim 1 job each from 10 queued");
+
+        const claimedIds = batchWinners.map((w) => w.id);
+        assert.strictEqual(new Set(claimedIds).size, 8, "All 8 claimed deployment IDs must be strictly unique");
+
+        const claimingWorkerIds = batchWinners.map((w) => w.workerId);
+        assert.strictEqual(new Set(claimingWorkerIds).size, 8, "Each worker must claim at most once");
+
+        const expectedTop8Ids = new Set(queuedBatch.map((d) => d.id));
+        assert.deepStrictEqual(
+          new Set(claimedIds),
+          expectedTop8Ids,
+          "Concurrent SKIP LOCKED claims must claim the 8 oldest QUEUED deployments"
+        );
+
+        const persistedBatch = await prisma.deployment.findMany({
+          where: { id: { in: [...queuedBatch.map((d) => d.id), tieEarlierCreated.id, tieLaterCreated.id] } },
+        });
+        const persistedById = new Map(persistedBatch.map((d) => [d.id, d]));
+
+        for (const claimed of batchWinners) {
+          assert.strictEqual(claimed.status, "INITIALIZING");
+          const row = persistedById.get(claimed.id);
+          assert.strictEqual(row?.status, "INITIALIZING");
+          assert.strictEqual(row?.workerId, claimed.workerId);
+          assert.ok(row?.startedAt !== null);
+          assert.ok(row?.heartbeatAt !== null);
+        }
+        assert.strictEqual(persistedById.get(tieEarlierCreated.id)?.status, "QUEUED");
+        assert.strictEqual(persistedById.get(tieLaterCreated.id)?.status, "QUEUED");
+
+        // Verify updatedAt ASC precedes createdAt ASC tie-breaking on remaining queue
+        const oldestCreatedNewerUpdated = await prisma.deployment.create({
+          data: {
+            projectId: projectB.id,
+            status: "QUEUED",
+            repositoryName: projectB.repositoryName!,
+            repositoryUrl: projectB.repositoryUrl!,
+            branch: `nway-updated-precedence-${runId}`,
+            createdAt: new Date(baseMs - 50_000),
+            updatedAt: new Date(baseMs + 30_000),
+          },
+        });
+        createdTest13Ids.push(oldestCreatedNewerUpdated.id);
+
+        const fifo1 = await burstWorkers[0].claimNextDeployment();
+        const fifo2 = await burstWorkers[0].claimNextDeployment();
+        const fifo3 = await burstWorkers[0].claimNextDeployment();
+
+        assert.strictEqual(fifo1?.id, tieEarlierCreated.id, "Tie on updatedAt must resolve by createdAt ASC (earlier)");
+        assert.strictEqual(fifo2?.id, tieLaterCreated.id, "Tie on updatedAt must resolve by createdAt ASC (later)");
+        assert.strictEqual(
+          fifo3?.id,
+          oldestCreatedNewerUpdated.id,
+          "updatedAt ASC must take FIFO priority over createdAt ASC"
+        );
+
+        // 13c. Empty queue across 8 concurrent workers
+        const emptyResults = await Promise.all(
+          burstWorkers.map((w) => w.claimNextDeployment())
+        );
+        assert.strictEqual(emptyResults.length, 8);
+        assert.ok(
+          emptyResults.every((r) => r === null),
+          "Empty queue across 8 concurrent workers must return null cleanly without errors"
+        );
+
+        console.log("   ✓ 8-way concurrent claims, unique IDs, FIFO ordering, and empty queue verified\n");
+      } finally {
+        if (createdTest13Ids.length > 0) {
+          await prisma.deployment.deleteMany({ where: { id: { in: createdTest13Ids } } }).catch(() => {});
+        }
+      }
+    }
+
+    // ----------------------------------------------------------------
+    // TEST 14: CANCELLATION-VS-CLAIM CONCURRENT RACE
+    // ----------------------------------------------------------------
+    console.log("[TEST 14] Concurrent Cancellation-vs-Claim Race Integrity");
+    {
+      const createdTest14Ids: string[] = [];
+      const raceClaimWorker = trackWorker(new DeploymentWorker(`race-claim-${runId}`));
+      const raceCancelWorker = trackWorker(new DeploymentWorker(`race-cancel-${runId}`));
+
+      try {
+        // 14a. Real claimNextDeployment() vs cancelDeployment() race across multiple iterations
+        for (let round = 0; round < 3; round++) {
+          const raceDep = await prisma.deployment.create({
+            data: {
+              projectId: projectA.id,
+              status: "QUEUED",
+              repositoryName: projectA.repositoryName!,
+              repositoryUrl: projectA.repositoryUrl!,
+              branch: `cancel-claim-race-${round}-${runId}`,
+            },
+          });
+          createdTest14Ids.push(raceDep.id);
+
+          const [claimed, cancelResult] = await Promise.all([
+            raceClaimWorker.claimNextDeployment(),
+            raceCancelWorker.cancelDeployment(raceDep.id, userA.id),
+          ]);
+
+          assert.strictEqual(cancelResult.success, true, "Cancellation must succeed cleanly without conflict error");
+          assert.strictEqual(cancelResult.status, "CANCELLED");
+
+          const persisted = await prisma.deployment.findUnique({ where: { id: raceDep.id } });
+          assert.strictEqual(persisted?.status, "CANCELLED", "Final persisted state must settle to CANCELLED");
+
+          if (claimed === null) {
+            // Cancelled while still QUEUED; claim must lose and leave workerId/startedAt null
+            assert.strictEqual(persisted?.workerId, null, "Unclaimed cancelled job must not persist workerId");
+            assert.strictEqual(persisted?.startedAt, null, "Unclaimed cancelled job must not persist startedAt");
+            assert.strictEqual(persisted?.errorMessage, "Deployment cancelled while queued.");
+          } else {
+            // Claim transitioned QUEUED -> INITIALIZING first; cancelDeployment must have cancelled it as active
+            assert.strictEqual(claimed.id, raceDep.id);
+            assert.strictEqual(claimed.status, "INITIALIZING");
+            assert.strictEqual(claimed.workerId, raceClaimWorker.workerId);
+            assert.strictEqual(persisted?.workerId, raceClaimWorker.workerId);
+            assert.ok(persisted?.startedAt !== null);
+            assert.strictEqual(
+              persisted?.errorMessage,
+              "Deployment cancelled by user.",
+              "Claimed deployment must never also take the queued-cancellation path"
+            );
+          }
+
+          await prisma.deployment.delete({ where: { id: raceDep.id } });
+        }
+
+        // 14b. Direct QUEUED-guarded cancel SQL vs claimNextDeployment() strict mutual exclusion
+        for (let round = 0; round < 5; round++) {
+          const xorDep = await prisma.deployment.create({
+            data: {
+              projectId: projectA.id,
+              status: "QUEUED",
+              repositoryName: projectA.repositoryName!,
+              repositoryUrl: projectA.repositoryUrl!,
+              branch: `cancel-claim-xor-${round}-${runId}`,
+            },
+          });
+          createdTest14Ids.push(xorDep.id);
+
+          const [claimed, queuedCancelRows] = await Promise.all([
+            raceClaimWorker.claimNextDeployment(),
+            prisma.$queryRaw<Array<{ id: string }>>`
+              UPDATE "Deployment"
+              SET
+                "status" = 'CANCELLED'::"DeploymentStatus",
+                "completedAt" = NOW(),
+                "errorMessage" = 'Deployment cancelled while queued.',
+                "updatedAt" = NOW()
+              WHERE "id" = ${xorDep.id}
+                AND "status" = 'QUEUED'::"DeploymentStatus"
+              RETURNING "id";
+            `,
+          ]);
+
+          const claimWon = claimed !== null;
+          const queuedCancelWon = queuedCancelRows.length === 1;
+          assert.notStrictEqual(
+            claimWon,
+            queuedCancelWon,
+            `QUEUED deployment ${xorDep.id} must be either claimed OR queued-cancelled, never both or neither`
+          );
+
+          const persisted = await prisma.deployment.findUnique({ where: { id: xorDep.id } });
+          if (claimWon) {
+            assert.strictEqual(claimed?.id, xorDep.id);
+            assert.strictEqual(persisted?.status, "INITIALIZING");
+            assert.strictEqual(persisted?.workerId, raceClaimWorker.workerId);
+          } else {
+            assert.strictEqual(persisted?.status, "CANCELLED");
+            assert.strictEqual(persisted?.workerId, null);
+            assert.strictEqual(persisted?.errorMessage, "Deployment cancelled while queued.");
+          }
+
+          await prisma.deployment.delete({ where: { id: xorDep.id } });
+        }
+
+        console.log("   ✓ Cancellation-vs-claim race enforced strict single-winner outcome\n");
+      } finally {
+        if (createdTest14Ids.length > 0) {
+          await prisma.deployment.deleteMany({ where: { id: { in: createdTest14Ids } } }).catch(() => {});
+        }
+      }
+    }
   } finally {
-    worker.stop();
-    // Clean up test users & projects
-    await prisma.user.deleteMany({ where: { id: { in: [userA.id, userB.id] } } });
+    for (const w of activeWorkers) {
+      w.stop();
+    }
+    deploymentWorker.stop();
+    for (const tag of createdImageTags) {
+      await deleteDockerImage(tag).catch(() => {});
+    }
+    try {
+      const projectIds = [projectA?.id, projectB?.id].filter(Boolean);
+      if (projectIds.length > 0) {
+        await prisma.deployment.deleteMany({ where: { projectId: { in: projectIds } } });
+        await prisma.project.deleteMany({ where: { id: { in: projectIds } } });
+      }
+      const userIds = [userA?.id, userB?.id].filter(Boolean);
+      if (userIds.length > 0) {
+        await prisma.githubAccount.deleteMany({ where: { userId: { in: userIds } } });
+        await prisma.user.deleteMany({ where: { id: { in: userIds } } });
+      }
+    } catch (cleanupErr) {
+      console.warn("Cleanup warning:", cleanupErr);
+    }
+    await prisma.$disconnect().catch(() => {});
   }
 
   console.log("==================================================================");
-  console.log("  ALL 12 PHASE 1.4 PIPELINE TESTS PASSED SUCCESSFULLY!            ");
+  console.log("  ALL 14 PHASE 1.4 PIPELINE TESTS PASSED SUCCESSFULLY!            ");
   console.log("==================================================================");
 }
 

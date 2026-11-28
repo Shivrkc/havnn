@@ -1,13 +1,17 @@
+import "../../utils/setupTestEnv";
 import assert from "assert";
+import crypto from "crypto";
 import { queryDeploymentAiHandler } from "../../controllers/ai.controller";
 import { setAiClientOverride, resetAiClientOverride, AiClient } from "../ai.service";
 import prisma from "../../lib/prisma";
+import { verifyTestDatabaseIdentity } from "../../utils/testDbGuard";
 
 async function runAiUxTests() {
   console.log("==================================================================");
   console.log("  AI ASSISTANT UX & INTERACTION TEST SUITE                       ");
   console.log("==================================================================\n");
 
+  const runId = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
   let capturedParams: any = null;
   const mockAiClient: AiClient = {
     generateContent: async (params) => {
@@ -15,16 +19,18 @@ async function runAiUxTests() {
       return "### Diagnosis\nAll checks normal. Citations: [Seq #1]";
     },
   };
-  setAiClientOverride(mockAiClient);
 
   let user: any;
   let project: any;
   let deployment: any;
 
   try {
+    await verifyTestDatabaseIdentity(prisma);
+    setAiClientOverride(mockAiClient);
+
     user = await prisma.user.create({
       data: {
-        email: `ai-ux-test-${Date.now()}@example.com`,
+        email: `ai-ux-test-${runId}@example.com`,
         name: "AI UX Tester",
       },
     });
@@ -229,13 +235,18 @@ async function runAiUxTests() {
     console.log("==================================================================");
   } finally {
     resetAiClientOverride();
-    if (project?.id) {
-      await prisma.deployment.deleteMany({ where: { projectId: project.id } });
-      await prisma.project.delete({ where: { id: project.id } });
+    try {
+      if (project?.id) {
+        await prisma.deployment.deleteMany({ where: { projectId: project.id } });
+        await prisma.project.deleteMany({ where: { id: project.id } });
+      }
+      if (user?.id) {
+        await prisma.user.deleteMany({ where: { id: user.id } });
+      }
+    } catch (cleanupErr) {
+      console.error("Cleanup error (non-fatal):", cleanupErr);
     }
-    if (user?.id) {
-      await prisma.user.delete({ where: { id: user.id } });
-    }
+    await prisma.$disconnect().catch(() => {});
   }
 }
 

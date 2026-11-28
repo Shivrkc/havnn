@@ -1,5 +1,8 @@
+import "../../utils/setupTestEnv";
 import assert from "assert";
+import crypto from "crypto";
 import prisma from "../../lib/prisma";
+import { verifyTestDatabaseIdentity } from "../../utils/testDbGuard";
 import {
   getDeploymentById,
   getProjectDeployments,
@@ -10,45 +13,52 @@ async function runPhase4MetadataTests() {
   console.log("  PHASE 4.1: RUNTIME METADATA CONTROLLER PROJECTION TESTS         ");
   console.log("==================================================================\n");
 
-  const testUser = await prisma.user.create({
-    data: {
-      name: "Phase 4 User",
-      email: `phase4-meta-${Date.now()}@example.com`,
-    },
-  });
-
-  const attackerUser = await prisma.user.create({
-    data: {
-      name: "Phase 4 Attacker",
-      email: `phase4-attacker-${Date.now()}@example.com`,
-    },
-  });
-
-  const testProject = await prisma.project.create({
-    data: {
-      name: "phase4-meta-project",
-      userId: testUser.id,
-      status: "ready",
-    },
-  });
-
-  const testDeployment = await prisma.deployment.create({
-    data: {
-      projectId: testProject.id,
-      repositoryName: "acme/web-app",
-      repositoryUrl: "https://github.com/acme/web-app",
-      branch: "main",
-      status: "RUNNING",
-      containerId: "container-phase4-meta-12345",
-      hostPort: 34567,
-      internalPort: 8080,
-      localUrl: "http://localhost:34567",
-      commitSha: "abcdef1234567890",
-      commitMsg: "feat: runtime metadata test",
-    },
-  });
+  const runId = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
+  let testUser: any;
+  let attackerUser: any;
+  let testProject: any;
+  let testDeployment: any;
 
   try {
+    await verifyTestDatabaseIdentity(prisma);
+
+    testUser = await prisma.user.create({
+      data: {
+        name: "Phase 4 User",
+        email: `phase4-meta-${runId}@example.com`,
+      },
+    });
+
+    attackerUser = await prisma.user.create({
+      data: {
+        name: "Phase 4 Attacker",
+        email: `phase4-attacker-${runId}@example.com`,
+      },
+    });
+
+    testProject = await prisma.project.create({
+      data: {
+        name: `phase4-meta-project-${runId}`,
+        userId: testUser.id,
+        status: "ready",
+      },
+    });
+
+    testDeployment = await prisma.deployment.create({
+      data: {
+        projectId: testProject.id,
+        repositoryName: "acme/web-app",
+        repositoryUrl: "https://github.com/acme/web-app",
+        branch: "main",
+        status: "RUNNING",
+        containerId: "container-phase4-meta-12345",
+        hostPort: 34567,
+        internalPort: 8080,
+        localUrl: "http://localhost:34567",
+        commitSha: "abcdef1234567890",
+        commitMsg: "feat: runtime metadata test",
+      },
+    });
     // ----------------------------------------------------------------
     // TEST 1: getDeploymentById returns containerId, hostPort, internalPort, localUrl
     // ----------------------------------------------------------------
@@ -198,9 +208,19 @@ async function runPhase4MetadataTests() {
     console.log("  ALL PHASE 4.1 RUNTIME METADATA TESTS PASSED SUCCESSFULLY!       ");
     console.log("==================================================================\n");
   } finally {
-    await prisma.deployment.deleteMany({ where: { projectId: testProject.id } });
-    await prisma.project.deleteMany({ where: { id: testProject.id } });
-    await prisma.user.deleteMany({ where: { id: { in: [testUser.id, attackerUser.id] } } });
+    try {
+      if (testProject?.id) {
+        await prisma.deployment.deleteMany({ where: { projectId: testProject.id } });
+        await prisma.project.deleteMany({ where: { id: testProject.id } });
+      }
+      const userIds = [testUser?.id, attackerUser?.id].filter(Boolean);
+      if (userIds.length > 0) {
+        await prisma.user.deleteMany({ where: { id: { in: userIds } } });
+      }
+    } catch (cleanupErr) {
+      console.warn("Cleanup warning:", cleanupErr);
+    }
+    await prisma.$disconnect().catch(() => {});
   }
 }
 

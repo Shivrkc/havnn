@@ -1,7 +1,10 @@
+import "../../utils/setupTestEnv";
 import assert from "assert";
+import crypto from "crypto";
 import http from "http";
 import app from "../../app";
 import prisma from "../../lib/prisma";
+import { verifyTestDatabaseIdentity } from "../../utils/testDbGuard";
 import { rateLimiterStore, getClientIp } from "../../middleware/rateLimit.middleware";
 import { generateToken, verifyToken } from "../../utils/jwt";
 import { encryptToken, decryptToken } from "../../utils/crypto";
@@ -54,7 +57,7 @@ async function runSecurityHardeningTests() {
     };
   }
 
-  const timestamp = Date.now();
+  const timestamp = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
   let userA: any;
   let userB: any;
   let tokenA: string = "";
@@ -63,6 +66,7 @@ async function runSecurityHardeningTests() {
   let deploymentA: any;
 
   try {
+    await verifyTestDatabaseIdentity(prisma);
     // --------------------------------------------------------------------------
     // Test 1: HTTP Security Headers & Information Disclosure
     // --------------------------------------------------------------------------
@@ -146,7 +150,7 @@ async function runSecurityHardeningTests() {
     const hugePassword = "a".repeat(200);
     const oversizedLoginRes = await apiRequest("/api/auth/login", {
       method: "POST",
-      body: { email: "user@example.com", password: hugePassword },
+      body: { email: `oversized-${timestamp}@example.com`, password: hugePassword },
     });
     assert.strictEqual(oversizedLoginRes.status, 400);
     assert.strictEqual(oversizedLoginRes.body.success, false);
@@ -379,17 +383,18 @@ async function runSecurityHardeningTests() {
     try {
       if (projectA?.id) {
         await prisma.deployment.deleteMany({ where: { projectId: projectA.id } });
-        await prisma.project.delete({ where: { id: projectA.id } });
+        await prisma.project.deleteMany({ where: { id: projectA.id } });
       }
       if (userA?.id) {
-        await prisma.user.delete({ where: { id: userA.id } });
+        await prisma.user.deleteMany({ where: { id: userA.id } });
       }
       if (userB?.id) {
-        await prisma.user.delete({ where: { id: userB.id } });
+        await prisma.user.deleteMany({ where: { id: userB.id } });
       }
     } catch (e) {
       console.warn("Cleanup warning:", e);
     }
+    await prisma.$disconnect().catch(() => {});
   }
 }
 

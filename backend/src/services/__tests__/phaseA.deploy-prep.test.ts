@@ -1,9 +1,12 @@
+import "../../utils/setupTestEnv";
 import assert from "assert";
+import crypto from "crypto";
 import fs from "fs";
 import path from "path";
 import { spawnSync } from "child_process";
 import axios from "axios";
 import prisma from "../../lib/prisma";
+import { verifyTestDatabaseIdentity } from "../../utils/testDbGuard";
 import { register } from "../auth.service";
 import {
   getFromEmail,
@@ -179,6 +182,8 @@ async function runPhaseATests() {
   // 4. Registration Compensating Rollback When Email Delivery Fails
   // --------------------------------------------------------------------------
   console.log("[TEST 4/5] Registration rolls back unverified user if email send fails...");
+  await verifyTestDatabaseIdentity(prisma);
+  const runId = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
   {
     const savedEnv = {
       RESEND_API_KEY: process.env.RESEND_API_KEY,
@@ -186,7 +191,7 @@ async function runPhaseATests() {
       NODE_ENV: process.env.NODE_ENV,
     };
     const originalFetch = globalThis.fetch;
-    const rollbackEmail = `rollback-phaseA-${Date.now()}@example.com`;
+    const rollbackEmail = `rollback-phaseA-${runId}@example.com`;
 
     try {
       process.env.RESEND_API_KEY = "re_test_mock_key";
@@ -272,7 +277,7 @@ async function runPhaseATests() {
       testUser = await prisma.user.create({
         data: {
           name: "Phase A GitHub User",
-          email: `gh-phaseA-${Date.now()}@example.com`,
+          email: `gh-phaseA-${runId}@example.com`,
         },
       });
 
@@ -334,7 +339,9 @@ async function runPhaseATests() {
   console.log("==================================================================");
 }
 
-runPhaseATests().catch((err) => {
-  console.error("Phase A test failed:", err);
-  process.exit(1);
-});
+runPhaseATests()
+  .finally(() => prisma.$disconnect().catch(() => {}))
+  .catch((err) => {
+    console.error("Phase A test failed:", err);
+    process.exit(1);
+  });

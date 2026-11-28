@@ -1,5 +1,9 @@
+import "../../utils/setupTestEnv";
 import assert from "assert";
+import crypto from "crypto";
+import { EventEmitter } from "events";
 import prisma from "../../lib/prisma";
+import { verifyTestDatabaseIdentity } from "../../utils/testDbGuard";
 import { LogStream } from "@prisma/client";
 import { BuildLogBatcher } from "../docker.service";
 import { sanitizeLogOutput } from "../../utils/sanitizer";
@@ -13,7 +17,7 @@ async function runDeploymentLogsTests() {
   console.log("  MODULE 6: DEPLOYMENT LOGS REGRESSION & VERIFICATION SUITE      ");
   console.log("==================================================================\n");
 
-  const timestamp = Date.now();
+  const timestamp = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
   const testUserAEmail = `mod6-user-a-${timestamp}@example.com`;
   const testUserBEmail = `mod6-user-b-${timestamp}@example.com`;
 
@@ -25,6 +29,7 @@ async function runDeploymentLogsTests() {
   let deploymentB: any;
 
   try {
+    await verifyTestDatabaseIdentity(prisma);
     // --------------------------------------------------------------------------
     // SETUP: Create test users and projects
     // --------------------------------------------------------------------------
@@ -436,29 +441,166 @@ async function runDeploymentLogsTests() {
     assert.strictEqual(postDeleteLogs, 0, "All associated BuildLog records must cascade-delete when deployment is removed");
     console.log("  ✓ Test 10 passed: Cascade deletion removed all associated BuildLog records\n");
 
+    // --------------------------------------------------------------------------
+    // Test 11: Bounded Keyset Streaming, Backpressure & Disconnect in Raw Logs
+    // --------------------------------------------------------------------------
+    console.log("Test 11: Bounded keyset streaming, backpressure, and disconnect in getDeploymentRawLogs...");
+    const streamDep = await prisma.deployment.create({
+      data: {
+        projectId: projectA.id,
+        repositoryName: "org/stream-raw-logs",
+        repositoryUrl: "https://github.com/org/stream-raw-logs",
+        branch: "main",
+        status: "BUILT",
+      },
+    });
+
+    const STREAM_TOTAL = 1200;
+    await prisma.buildLog.createMany({
+      data: Array.from({ length: STREAM_TOTAL }, (_, i) => ({
+        deploymentId: streamDep.id,
+        line: `stream-log-line-${i + 1}`,
+        stream: i === 0 ? LogStream.SYSTEM : LogStream.STDOUT,
+        sequence: i + 1,
+        timestamp: new Date(Date.now() - (STREAM_TOTAL - i) * 10),
+      })),
+    });
+
+    const origFindManyForStream = prisma.buildLog.findMany.bind(prisma.buildLog);
+    try {
+      const chunkRowCounts: number[] = [];
+      const chunkTakes: number[] = [];
+      const selectedKeysList: string[][] = [];
+
+      (prisma.buildLog as any).findMany = async (args: any) => {
+        if (args?.where?.deploymentId === streamDep.id) {
+          chunkTakes.push(args.take);
+          selectedKeysList.push(Object.keys(args.select || {}).sort());
+        }
+        const rows = await origFindManyForStream(args);
+        if (args?.where?.deploymentId === streamDep.id && Array.isArray(rows)) {
+          chunkRowCounts.push(rows.length);
+        }
+        return rows;
+      };
+
+      const createStreamingMockRes = (opts?: { simulateBackpressureOnFirstWrite?: boolean; abortAfterFirstWrite?: boolean }) => {
+        const emitter = new EventEmitter();
+        const writtenChunks: string[] = [];
+        let writeCount = 0;
+        let endCalled = 0;
+        let statusCode = 0;
+        let headersSent = false;
+        const headers: Record<string, string> = {};
+        const res: any = Object.assign(emitter, {
+          get headersSent() {
+            return headersSent;
+          },
+          get writableEnded() {
+            return endCalled > 0;
+          },
+          setHeader(k: string, v: string) {
+            headers[k.toLowerCase()] = String(v);
+          },
+          status(code: number) {
+            statusCode = code;
+            return res;
+          },
+          write(chunk: string) {
+            headersSent = true;
+            writeCount += 1;
+            writtenChunks.push(String(chunk));
+            if (opts?.simulateBackpressureOnFirstWrite && writeCount === 1) {
+              setTimeout(() => res.emit("drain"), 15);
+              return false;
+            }
+            if (opts?.abortAfterFirstWrite && writeCount === 1) {
+              res.emit("close");
+            }
+            return true;
+          },
+          end(chunk?: string) {
+            headersSent = true;
+            if (chunk) writtenChunks.push(String(chunk));
+            endCalled += 1;
+            return res;
+          },
+          json(data: any) {
+            headersSent = true;
+            writtenChunks.push(JSON.stringify(data));
+            return res;
+          },
+          send(data: any) {
+            headersSent = true;
+            writtenChunks.push(String(data));
+            return res;
+          },
+          _getResult: () => ({ statusCode, headers, writtenChunks, writeCount, endCalled }),
+        });
+        return res;
+      };
+
+      // Subtest 11a: Full 1,200-line keyset stream + backpressure pause/resume
+      const streamReq1: any = Object.assign(new EventEmitter(), {
+        user: { id: userA.id },
+        params: { deploymentId: streamDep.id },
+      });
+      const streamRes1 = createStreamingMockRes({ simulateBackpressureOnFirstWrite: true });
+      await getDeploymentRawLogs(streamReq1, streamRes1);
+      const r1 = streamRes1._getResult();
+
+      assert.strictEqual(r1.statusCode, 200);
+      assert.strictEqual(r1.writeCount, 3, "1200 logs must stream in 3 bounded chunks (500+500+200)");
+      assert.strictEqual(r1.endCalled, 1, "Response stream must call end() once");
+      assert.deepStrictEqual(chunkRowCounts, [500, 500, 200], "Keyset chunks must be bounded to 500 rows max");
+      assert.deepStrictEqual(chunkTakes, [500, 500, 500], "Every DB query must enforce bounded take=500");
+      for (const keys of selectedKeysList) {
+        assert.deepStrictEqual(keys, ["line", "sequence", "stream", "timestamp"], "Must select only required log fields");
+      }
+      const fullText = r1.writtenChunks.join("");
+      const streamedLines = fullText.trimEnd().split("\n");
+      assert.strictEqual(streamedLines.length, STREAM_TOTAL, "Streamed output must include all 1,200 ordered lines");
+      assert(streamedLines[0].includes("[SYSTEM] [1] stream-log-line-1"));
+      assert(streamedLines[STREAM_TOTAL - 1].includes(`[STDOUT] [${STREAM_TOTAL}] stream-log-line-${STREAM_TOTAL}`));
+
+      // Subtest 11b: Client disconnect stops subsequent keyset chunk queries early
+      chunkRowCounts.length = 0;
+      const streamReq2: any = Object.assign(new EventEmitter(), {
+        user: { id: userA.id },
+        params: { deploymentId: streamDep.id },
+      });
+      const streamRes2 = createStreamingMockRes({ abortAfterFirstWrite: true });
+      await getDeploymentRawLogs(streamReq2, streamRes2);
+      const r2 = streamRes2._getResult();
+
+      assert.strictEqual(chunkRowCounts.length, 1, "Must stop querying further chunks immediately on client disconnect");
+      assert.strictEqual(r2.writeCount, 1, "Only the first chunk should be written before disconnect");
+      assert.strictEqual(r2.endCalled, 0, "Should not call end() after client disconnects");
+    } finally {
+      (prisma.buildLog as any).findMany = origFindManyForStream;
+      await prisma.deployment.deleteMany({ where: { id: streamDep.id } }).catch(() => {});
+    }
+    console.log("  ✓ Test 11 passed: Bounded keyset streaming, backpressure drain, and disconnect safety verified\n");
+
     console.log("==================================================================");
-    console.log("  ALL 10 MODULE 6 REGRESSION TESTS PASSED SUCCESSFULLY!          ");
+    console.log("  ALL 11 MODULE 6 REGRESSION TESTS PASSED SUCCESSFULLY!          ");
     console.log("==================================================================\n");
   } finally {
     // Teardown test entities
     try {
-      if (projectA?.id) {
-        await prisma.deployment.deleteMany({ where: { projectId: projectA.id } });
-        await prisma.project.delete({ where: { id: projectA.id } });
+      const projectIds = [projectA?.id, projectB?.id].filter(Boolean);
+      if (projectIds.length > 0) {
+        await prisma.deployment.deleteMany({ where: { projectId: { in: projectIds } } });
+        await prisma.project.deleteMany({ where: { id: { in: projectIds } } });
       }
-      if (projectB?.id) {
-        await prisma.deployment.deleteMany({ where: { projectId: projectB.id } });
-        await prisma.project.delete({ where: { id: projectB.id } });
-      }
-      if (userA?.id) {
-        await prisma.user.delete({ where: { id: userA.id } });
-      }
-      if (userB?.id) {
-        await prisma.user.delete({ where: { id: userB.id } });
+      const userIds = [userA?.id, userB?.id].filter(Boolean);
+      if (userIds.length > 0) {
+        await prisma.user.deleteMany({ where: { id: { in: userIds } } });
       }
     } catch (cleanupErr) {
       console.error("Test cleanup error (non-fatal):", cleanupErr);
     }
+    await prisma.$disconnect().catch(() => {});
   }
 }
 

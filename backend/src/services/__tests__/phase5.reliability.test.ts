@@ -1,5 +1,9 @@
+import "../../utils/setupTestEnv";
 import assert from "assert";
+import crypto from "crypto";
 import prisma from "../../lib/prisma";
+import { verifyTestDatabaseIdentity } from "../../utils/testDbGuard";
+import { deploymentWorker } from "../deployment.worker";
 import { getUserProjects, getUserProjectById } from "../project.service";
 import { stopDeploymentHandler } from "../../controllers/deployment.controller";
 
@@ -8,22 +12,28 @@ async function runPhase5ReliabilityTests() {
   console.log("  PHASE 5: DEPLOYMENT EXPERIENCE & RELIABILITY TEST SUITE        ");
   console.log("==================================================================\n");
 
-  const testUser = await prisma.user.create({
-    data: {
-      name: "Phase 5 User",
-      email: `phase5-rel-${Date.now()}@example.com`,
-    },
-  });
-
-  const testProject = await prisma.project.create({
-    data: {
-      name: "phase5-reliability-project",
-      userId: testUser.id,
-      status: "ready",
-    },
-  });
+  const runId = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
+  deploymentWorker.stop();
+  let testUser: any;
+  let testProject: any;
 
   try {
+    await verifyTestDatabaseIdentity(prisma);
+
+    testUser = await prisma.user.create({
+      data: {
+        name: "Phase 5 User",
+        email: `phase5-rel-${runId}@example.com`,
+      },
+    });
+
+    testProject = await prisma.project.create({
+      data: {
+        name: `phase5-reliability-project-${runId}`,
+        userId: testUser.id,
+        status: "ready",
+      },
+    });
     // ----------------------------------------------------------------
     // TEST 1: LIVE DEPLOYMENT PRESERVED WHEN NEWER DEPLOYMENT IS BUILDING
     // ----------------------------------------------------------------
@@ -125,10 +135,19 @@ async function runPhase5ReliabilityTests() {
     console.log("  ALL PHASE 5 RELIABILITY TESTS PASSED SUCCESSFULLY!             ");
     console.log("==================================================================\n");
   } finally {
-    // Cleanup
-    await prisma.deployment.deleteMany({ where: { projectId: testProject.id } });
-    await prisma.project.deleteMany({ where: { userId: testUser.id } });
-    await prisma.user.deleteMany({ where: { id: testUser.id } });
+    deploymentWorker.stop();
+    try {
+      if (testProject?.id) {
+        await prisma.deployment.deleteMany({ where: { projectId: testProject.id } });
+      }
+      if (testUser?.id) {
+        await prisma.project.deleteMany({ where: { userId: testUser.id } });
+        await prisma.user.deleteMany({ where: { id: testUser.id } });
+      }
+    } catch (cleanupErr) {
+      console.warn("Cleanup warning:", cleanupErr);
+    }
+    await prisma.$disconnect().catch(() => {});
   }
 }
 

@@ -1,5 +1,8 @@
+import "../../utils/setupTestEnv";
 import assert from "assert";
+import crypto from "crypto";
 import prisma from "../../lib/prisma";
+import { verifyTestDatabaseIdentity } from "../../utils/testDbGuard";
 import { register, login, forgotPassword, normalizeEmail } from "../auth.service";
 import { AUTH_MESSAGES } from "../../constants/messages";
 
@@ -18,7 +21,7 @@ async function runTest() {
     return originalFetch(input, init);
   };
 
-  const baseId = Date.now();
+  const baseId = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
   const rawEmailWithMixedCaseAndSpaces = `  User.${baseId}@Example.COM  `;
   const expectedNormalizedEmail = `user.${baseId}@example.com`;
   const rawLoginDifferentCasing = `USER.${baseId}@EXAMPLE.COM`;
@@ -28,6 +31,7 @@ async function runTest() {
   let createdUserId: string | null = null;
 
   try {
+    await verifyTestDatabaseIdentity(prisma);
     // 1. Test normalizeEmail utility function directly
     console.log("1. Testing normalizeEmail utility...");
     assert.strictEqual(
@@ -164,9 +168,8 @@ async function runTest() {
     console.log("  ALL AUTH EMAIL NORMALIZATION TESTS PASSED SUCCESSFULLY!         ");
     console.log("==================================================================");
   } finally {
-    if (createdUserId) {
-      // Clean up test data
-      try {
+    try {
+      if (createdUserId) {
         await prisma.emailVerificationToken.deleteMany({
           where: { userId: createdUserId },
         });
@@ -176,11 +179,15 @@ async function runTest() {
         await prisma.user.deleteMany({
           where: { id: createdUserId },
         });
-      } catch (cleanupErr) {
-        console.error("Cleanup error:", cleanupErr);
       }
+      await prisma.user.deleteMany({
+        where: { email: expectedNormalizedEmail },
+      });
+    } catch (cleanupErr) {
+      console.error("Cleanup error:", cleanupErr);
     }
     globalThis.fetch = originalFetch;
+    await prisma.$disconnect().catch(() => {});
   }
 }
 

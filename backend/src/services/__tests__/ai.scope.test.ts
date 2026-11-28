@@ -1,5 +1,8 @@
+import "../../utils/setupTestEnv";
 import assert from "assert";
+import crypto from "crypto";
 import prisma from "../../lib/prisma";
+import { verifyTestDatabaseIdentity } from "../../utils/testDbGuard";
 import { LogStream } from "@prisma/client";
 import {
   queryDeploymentAi,
@@ -137,7 +140,7 @@ async function runAiScopeTests() {
   // --------------------------------------------------------------------------
   console.log("\n--- PART 3: Verifying Gemini Provider Call & Context Isolation ---");
 
-  const timestamp = Date.now();
+  const timestamp = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
   let user: any;
   let project: any;
   let deployment: any;
@@ -153,6 +156,7 @@ async function runAiScopeTests() {
   };
 
   try {
+    await verifyTestDatabaseIdentity(prisma);
     setAiClientOverride(mockAiClient);
 
     user = await prisma.user.create({
@@ -298,14 +302,15 @@ async function runAiScopeTests() {
     try {
       if (project?.id) {
         await prisma.deployment.deleteMany({ where: { projectId: project.id } });
-        await prisma.project.delete({ where: { id: project.id } });
+        await prisma.project.deleteMany({ where: { id: project.id } });
       }
       if (user?.id) {
-        await prisma.user.delete({ where: { id: user.id } });
+        await prisma.user.deleteMany({ where: { id: user.id } });
       }
     } catch (cleanupErr) {
       console.error("Cleanup error (non-fatal):", cleanupErr);
     }
+    await prisma.$disconnect().catch(() => {});
   }
 }
 

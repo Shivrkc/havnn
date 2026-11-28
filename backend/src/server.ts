@@ -1,7 +1,13 @@
 import path from "path";
 import dotenv from "dotenv";
-dotenv.config({ path: path.resolve(__dirname, "../.env") });
-dotenv.config();
+import { initializeSafeTestDatabaseEnv, isTestExecution } from "./utils/testDbGuard";
+
+if (isTestExecution()) {
+  initializeSafeTestDatabaseEnv();
+} else {
+  dotenv.config({ path: path.resolve(__dirname, "../.env") });
+  dotenv.config();
+}
 
 import app from "./app";
 import { deploymentWorker, isDeploymentWorkerEnabled } from "./services/deployment.worker";

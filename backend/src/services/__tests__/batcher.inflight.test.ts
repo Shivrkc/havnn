@@ -1,5 +1,8 @@
+import "../../utils/setupTestEnv";
 import assert from "assert";
+import crypto from "crypto";
 import prisma from "../../lib/prisma";
+import { verifyTestDatabaseIdentity } from "../../utils/testDbGuard";
 import { BuildLogBatcher } from "../docker.service";
 import { LogStream } from "@prisma/client";
 
@@ -8,23 +11,27 @@ async function runInflightBatcherTests() {
   console.log("  BUILD LOG BATCHER: IN-FLIGHT CONCURRENCY & FLUSHALL REGRESSION  ");
   console.log("==================================================================\n");
 
-  const testUser = await prisma.user.create({
-    data: {
-      name: "Batcher Inflight User",
-      email: `batcher-inflight-${Date.now()}@example.com`,
-    },
-  });
-
-  const testProject = await prisma.project.create({
-    data: {
-      name: "batcher-inflight-proj",
-      userId: testUser.id,
-    },
-  });
-
+  const runId = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
   const originalCreateMany = prisma.buildLog.createMany;
+  let testUser: any;
+  let testProject: any;
 
   try {
+    await verifyTestDatabaseIdentity(prisma);
+
+    testUser = await prisma.user.create({
+      data: {
+        name: "Batcher Inflight User",
+        email: `batcher-inflight-${runId}@example.com`,
+      },
+    });
+
+    testProject = await prisma.project.create({
+      data: {
+        name: `batcher-inflight-proj-${runId}`,
+        userId: testUser.id,
+      },
+    });
     // ----------------------------------------------------------------
     // TEST 1: flushAll awaits in-flight flush without hang or log loss
     // ----------------------------------------------------------------
@@ -193,19 +200,22 @@ async function runInflightBatcherTests() {
 
     // Cleanup test data
     try {
-      await prisma.buildLog.deleteMany({
-        where: { deployment: { project: { userId: testUser.id } } },
-      });
-      await prisma.deployment.deleteMany({
-        where: { project: { userId: testUser.id } },
-      });
-      await prisma.project.deleteMany({
-        where: { userId: testUser.id },
-      });
-      await prisma.user.delete({
-        where: { id: testUser.id },
-      });
+      if (testUser?.id) {
+        await prisma.buildLog.deleteMany({
+          where: { deployment: { project: { userId: testUser.id } } },
+        });
+        await prisma.deployment.deleteMany({
+          where: { project: { userId: testUser.id } },
+        });
+        await prisma.project.deleteMany({
+          where: { userId: testUser.id },
+        });
+        await prisma.user.deleteMany({
+          where: { id: testUser.id },
+        });
+      }
     } catch {}
+    await prisma.$disconnect().catch(() => {});
   }
 }
 

@@ -1,10 +1,20 @@
+import "../../utils/setupTestEnv";
 import assert from "assert";
+import crypto from "crypto";
 import axios from "axios";
 import prisma from "../../lib/prisma";
+import { verifyTestDatabaseIdentity } from "../../utils/testDbGuard";
 import { loginWithGoogle, loginWithGithub } from "../auth.service";
 
 async function runTest() {
   console.log("Starting OAuth Redirect URI Configuration Regression Test...\n");
+
+  const runId = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
+  const googleEmail = `test-google-${runId}@example.com`;
+  const githubEmail = `test-github-${runId}@example.com`;
+  const googleSub = `google-sub-${runId}`;
+  const githubNumericId = 900000000 + crypto.randomInt(10000000, 99999999);
+  const githubUsername = `test-github-${runId}`;
 
   const originalPost = axios.post;
   const originalGet = axios.get;
@@ -24,6 +34,8 @@ async function runTest() {
   process.env.GITHUB_CLIENT_SECRET = "mock-github-secret";
 
   try {
+    await verifyTestDatabaseIdentity(prisma);
+
     // 1. Test default/fallback Google redirect URI
     console.log("1. Testing Google default redirect URI...");
     delete process.env.GOOGLE_CALLBACK_URL;
@@ -40,8 +52,8 @@ async function runTest() {
     (axios as any).get = async (url: string) => {
       return {
         data: {
-          sub: "12345",
-          email: "test-google@example.com",
+          sub: googleSub,
+          email: googleEmail,
           email_verified: true,
         },
       };
@@ -83,9 +95,9 @@ async function runTest() {
       if (url === "https://api.github.com/user") {
         return {
           data: {
-            id: 999999999,
-            login: "test-github-user",
-            email: "test-github@example.com",
+            id: githubNumericId,
+            login: githubUsername,
+            email: githubEmail,
           },
         };
       }
@@ -125,12 +137,16 @@ async function runTest() {
     process.env.GITHUB_CALLBACK_URL = originalGithubCallback;
 
     try {
+      await prisma.githubAccount.deleteMany({
+        where: { githubUserId: String(githubNumericId) },
+      });
       await prisma.user.deleteMany({
-        where: { email: { in: ["test-google@example.com", "test-github@example.com"] } },
+        where: { email: { in: [googleEmail, githubEmail] } },
       });
     } catch (cleanupErr) {
       console.warn("Notice: Cleanup of test users skipped or failed:", cleanupErr);
     }
+    await prisma.$disconnect().catch(() => {});
   }
 }
 

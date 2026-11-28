@@ -1,9 +1,14 @@
 import fs from "fs";
 import path from "path";
 import dotenv from "dotenv";
+import { initializeSafeTestDatabaseEnv, isTestExecution } from "./utils/testDbGuard";
 
-dotenv.config({ path: path.resolve(__dirname, "../.env") });
-dotenv.config();
+if (isTestExecution()) {
+  initializeSafeTestDatabaseEnv();
+} else {
+  dotenv.config({ path: path.resolve(__dirname, "../.env") });
+  dotenv.config();
+}
 
 import prisma from "./lib/prisma";
 import { DeploymentWorker, deploymentWorker } from "./services/deployment.worker";

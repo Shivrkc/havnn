@@ -1,9 +1,12 @@
+import "../../utils/setupTestEnv";
 import assert from "assert";
+import crypto from "crypto";
 import path from "path";
 import fs from "fs";
 import prisma from "../../lib/prisma";
+import { verifyTestDatabaseIdentity } from "../../utils/testDbGuard";
 import { LogStream } from "@prisma/client";
-import { DeploymentWorker, PrepareWorkspaceFn } from "../deployment.worker";
+import { DeploymentWorker, deploymentWorker, PrepareWorkspaceFn } from "../deployment.worker";
 import { SCRATCH_ROOT_DIR } from "../../constants/build.constants";
 import { deleteDockerImage } from "../docker.service";
 import { encryptToken } from "../../utils/crypto";
@@ -18,23 +21,34 @@ async function runPhase15Tests() {
   console.log("  PHASE 1.5: BACKEND DEPLOYMENT ORCHESTRATION VERIFICATION SUITE  ");
   console.log("==================================================================\n");
 
-  const timestamp = Date.now();
+  const timestamp = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
   const testUserAEmail = `phase15-user-a-${timestamp}@example.com`;
   const testUserBEmail = `phase15-user-b-${timestamp}@example.com`;
 
+  deploymentWorker.stop();
   let userA: any;
   let userB: any;
   let projectA: any;
   let projectB: any;
+  let imageTag1: string = "";
 
   const activeWorkers: DeploymentWorker[] = [];
-  const createWorker = (customWorkerId?: string, prepareWorkspaceOverride?: PrepareWorkspaceFn) => {
-    const w = new DeploymentWorker(customWorkerId, prepareWorkspaceOverride);
+  const createWorker = (
+    customWorkerId?: string,
+    prepareWorkspaceOverride?: PrepareWorkspaceFn,
+    fastPathOverrides?: ConstructorParameters<typeof DeploymentWorker>[2]
+  ) => {
+    const w = new DeploymentWorker(
+      customWorkerId ? `${customWorkerId}-${timestamp}` : undefined,
+      prepareWorkspaceOverride,
+      fastPathOverrides
+    );
     activeWorkers.push(w);
     return w;
   };
 
   try {
+    await verifyTestDatabaseIdentity(prisma);
     // ----------------------------------------------------------------
     // SETUP: Users, GitHub accounts, Projects
     // ----------------------------------------------------------------
@@ -158,32 +172,39 @@ async function runPhase15Tests() {
     // TEST 4: End-to-End Execution to BUILT & Docker Image Artifact Retention
     // ----------------------------------------------------------------
     console.log("[TEST 4/13] E2E Execution to BUILT & Docker Image Artifact Retention");
-    let imageTag1: string = "";
     {
-      const worker = createWorker("worker-p15-e2e", async (depId) => {
-        const wsDir = path.resolve(SCRATCH_ROOT_DIR, depId);
-        const rDir = path.join(wsDir, "repo");
-        await fs.promises.mkdir(rDir, { recursive: true });
-        await fs.promises.writeFile(
-          path.join(rDir, "Dockerfile"),
-          "FROM hello-world:latest\nCMD [\"echo\", \"phase15-built\"]\n"
-        );
-        imageTag1 = `cloudforge/deployment-${depId}:sha1111`;
-        await prisma.deployment.update({
-          where: { id: depId },
-          data: { commitSha: "1111111111111111111111111111111111111111", imageTag: imageTag1 },
-        });
-        return {
-          deploymentId: depId,
-          workspaceDir: wsDir,
-          repoDir: rDir,
-          dockerfilePath: "Dockerfile",
-          commitSha: "1111111111111111111111111111111111111111",
-          commitMsg: "feat: initial working build",
-          commitAuthor: "Alice <alice@example.com>",
-          imageTag: imageTag1,
-        };
-      });
+      const worker = createWorker(
+        "worker-p15-e2e",
+        async (depId) => {
+          const wsDir = path.resolve(SCRATCH_ROOT_DIR, depId);
+          const rDir = path.join(wsDir, "repo");
+          await fs.promises.mkdir(rDir, { recursive: true });
+          await fs.promises.writeFile(
+            path.join(rDir, "Dockerfile"),
+            "FROM alpine:latest\nCMD [\"echo\", \"phase15-built\"]\n"
+          );
+          imageTag1 = `cloudforge/deployment-${depId}:sha1111`;
+          await prisma.deployment.update({
+            where: { id: depId },
+            data: { commitSha: "1111111111111111111111111111111111111111", imageTag: imageTag1 },
+          });
+          return {
+            deploymentId: depId,
+            workspaceDir: wsDir,
+            repoDir: rDir,
+            dockerfilePath: "Dockerfile",
+            commitSha: "1111111111111111111111111111111111111111",
+            commitMsg: "feat: initial working build",
+            commitAuthor: "Alice <alice@example.com>",
+            imageTag: imageTag1,
+          };
+        },
+        { inspectExposedPort: async () => 3000 }
+      );
+
+      // Stub out container startup/promotion so Test 4 isolates the BUILT boundary & image retention
+      // without starting a short-lived echo container.
+      (worker as any).executeStartupAndPromotion = async () => ({ success: false, promoted: false });
 
       try {
         await worker.processNext();
@@ -477,17 +498,31 @@ async function runPhase15Tests() {
     for (const w of activeWorkers) {
       w.stop();
     }
+    deploymentWorker.stop();
+    if (imageTag1) {
+      await deleteDockerImage(imageTag1).catch(() => {});
+    }
     // Teardown test projects & users
     try {
-      await prisma.project.deleteMany({
-        where: { id: { in: [projectA?.id, projectB?.id].filter(Boolean) } },
-      });
-      await prisma.user.deleteMany({
-        where: { id: { in: [userA?.id, userB?.id].filter(Boolean) } },
-      });
+      const projectIds = [projectA?.id, projectB?.id].filter(Boolean);
+      if (projectIds.length > 0) {
+        await prisma.deployment.deleteMany({
+          where: { projectId: { in: projectIds } },
+        });
+        await prisma.project.deleteMany({
+          where: { id: { in: projectIds } },
+        });
+      }
+      const userIds = [userA?.id, userB?.id].filter(Boolean);
+      if (userIds.length > 0) {
+        await prisma.user.deleteMany({
+          where: { id: { in: userIds } },
+        });
+      }
     } catch {
       // Ignore teardown errors
     }
+    await prisma.$disconnect().catch(() => {});
   }
 }
 

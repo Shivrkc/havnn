@@ -1,6 +1,8 @@
+import "../../utils/setupTestEnv";
 import assert from "assert";
-import http from "http";
+import crypto from "crypto";
 import prisma from "../../lib/prisma";
+import { verifyTestDatabaseIdentity } from "../../utils/testDbGuard";
 import { DeploymentWorker, deploymentWorker } from "../deployment.worker";
 import { restartDeploymentHandler } from "../../controllers/deployment.controller";
 
@@ -9,26 +11,31 @@ async function runPhase34Tests() {
   console.log("  PHASE 3.4: ORDERING, DURABLE RESTARTS & CONCURRENCY TESTS       ");
   console.log("==================================================================\n");
 
+  const runId = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
   deploymentWorker.stop();
-  const worker1 = new DeploymentWorker("test-worker-1");
-  const worker2 = new DeploymentWorker("test-worker-2");
+  const worker1 = new DeploymentWorker(`test-worker-1-${runId}`);
+  const worker2 = new DeploymentWorker(`test-worker-2-${runId}`);
 
-  const testUser = await prisma.user.create({
-    data: {
-      name: "Phase 3.4 User",
-      email: `phase34-${Date.now()}@example.com`,
-    },
-  });
-
-  const testProject = await prisma.project.create({
-    data: {
-      name: "phase34-project",
-      userId: testUser.id,
-      status: "idle",
-    },
-  });
+  let testUser: any;
+  let testProject: any;
 
   try {
+    await verifyTestDatabaseIdentity(prisma);
+
+    testUser = await prisma.user.create({
+      data: {
+        name: "Phase 3.4 User",
+        email: `phase34-${runId}@example.com`,
+      },
+    });
+
+    testProject = await prisma.project.create({
+      data: {
+        name: `phase34-project-${runId}`,
+        userId: testUser.id,
+        status: "idle",
+      },
+    });
     // ----------------------------------------------------------------
     // TEST 1: P0 - OLDER DEPLOYMENT CANNOT OVERWRITE NEWER LIVE DEPLOYMENT
     // ----------------------------------------------------------------
@@ -347,9 +354,6 @@ async function runPhase34Tests() {
     // ----------------------------------------------------------------
     console.log("[TEST 7/9] P1: Distributed Database Lock Prevents Multi-Worker Reconciliation Overlap");
     {
-      // Clean any existing lock
-      await prisma.systemLock.deleteMany({ where: { key: "havn_reconciler" } });
-
       // Simulate a running deployment
       const runDep = await prisma.deployment.create({
         data: {
@@ -363,12 +367,17 @@ async function runPhase34Tests() {
       });
 
       // Worker 1 acquires lock and reconciles
-      const count1 = await worker1.reconcileRunningDeployments(async () => {
-        // While Worker 1 is in the middle of inspecting, Worker 2 attempts to reconcile
-        const count2 = await worker2.reconcileRunningDeployments();
-        assert.strictEqual(count2, 0, "Worker 2 must be rejected because Worker 1 holds the database lock");
-        return { exists: true, running: true };
-      });
+      const count1 = await worker1.reconcileRunningDeployments(
+        async () => {
+          // While Worker 1 is in the middle of inspecting, Worker 2 attempts to reconcile
+          const count2 = await worker2.reconcileRunningDeployments(undefined, {
+            projectId: testProject.id,
+          });
+          assert.strictEqual(count2, 0, "Worker 2 must be rejected because Worker 1 holds the database lock");
+          return { exists: true, running: true };
+        },
+        { projectId: testProject.id }
+      );
 
       // After Worker 1 finishes, lock lease is released in finally
       const lockRow = await prisma.systemLock.findUnique({ where: { key: "havn_reconciler" } });
@@ -379,7 +388,10 @@ async function runPhase34Tests() {
       );
 
       // Now Worker 2 can acquire the lock
-      const count3 = await worker2.reconcileRunningDeployments(async () => ({ exists: true, running: true }));
+      const count3 = await worker2.reconcileRunningDeployments(
+        async () => ({ exists: true, running: true }),
+        { projectId: testProject.id }
+      );
       assert.strictEqual(count3, 0, "Worker 2 successfully acquired lock and evaluated running fleet");
 
       console.log("   ✓ SystemLock provides distributed coordination without open transactions during inspect\n");
@@ -475,9 +487,12 @@ async function runPhase34Tests() {
       });
 
       // Reconciler inspect returns daemon unavailable
-      const count = await worker1.reconcileRunningDeployments(async () => {
-        return { exists: false, running: false, error: "Docker daemon unavailable: connection refused" };
-      });
+      const count = await worker1.reconcileRunningDeployments(
+        async () => {
+          return { exists: false, running: false, error: "Docker daemon unavailable: connection refused" };
+        },
+        { projectId: testProject.id }
+      );
 
       assert.strictEqual(count, 0, "No deployments must be crashed when daemon is unavailable");
       const checkDep = await prisma.deployment.findUnique({ where: { id: runningDep.id } });
@@ -492,10 +507,25 @@ async function runPhase34Tests() {
   } finally {
     worker1.stop();
     worker2.stop();
-    await prisma.deployment.deleteMany({ where: { projectId: testProject.id } });
-    await prisma.project.deleteMany({ where: { id: testProject.id } });
-    await prisma.systemLock.deleteMany({ where: { key: "havn_reconciler" } });
-    await prisma.user.deleteMany({ where: { id: testUser.id } });
+    deploymentWorker.stop();
+    try {
+      await prisma.systemLock.deleteMany({
+        where: {
+          key: "havn_reconciler",
+          holder: { in: [worker1.workerId, worker2.workerId] },
+        },
+      });
+      if (testProject?.id) {
+        await prisma.deployment.deleteMany({ where: { projectId: testProject.id } });
+        await prisma.project.deleteMany({ where: { id: testProject.id } });
+      }
+      if (testUser?.id) {
+        await prisma.user.deleteMany({ where: { id: testUser.id } });
+      }
+    } catch (cleanupErr) {
+      console.warn("Cleanup warning:", cleanupErr);
+    }
+    await prisma.$disconnect().catch(() => {});
   }
 }
 

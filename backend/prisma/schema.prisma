@@ -139,6 +139,8 @@ model Deployment {
   exitCode     Int?
   errorMessage String?
 
+  nextLogSequence Int @default(1)
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 

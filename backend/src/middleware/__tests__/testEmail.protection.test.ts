@@ -1,6 +1,9 @@
+import "../../utils/setupTestEnv";
 import assert from "assert";
+import crypto from "crypto";
 import http from "http";
 import app from "../../app";
+import prisma from "../../lib/prisma";
 import { rateLimiterStore } from "../rateLimit.middleware";
 
 async function makeRequest(options: http.RequestOptions, body?: any): Promise<{ statusCode: number; headers: http.IncomingHttpHeaders; body: any }> {
@@ -42,6 +45,9 @@ async function runTest() {
   const address = server.address() as any;
   const port = address.port;
 
+  const runId = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
+  const devTestEmail = `dev-${runId}@example.com`;
+  const prodTargetEmail = `target-${runId}@external.com`;
   const originalNodeEnv = process.env.NODE_ENV;
 
   const originalTrustProxy = app.get("trust proxy");
@@ -92,7 +98,7 @@ async function runTest() {
               "X-Forwarded-For": testIp,
             },
           },
-          { email: "dev@example.com" }
+          { email: devTestEmail }
         );
         assert.strictEqual(res.statusCode, 200, `Request ${i} should be permitted`);
       }
@@ -109,7 +115,7 @@ async function runTest() {
             "X-Forwarded-For": testIp,
           },
         },
-        { email: "dev@example.com" }
+        { email: devTestEmail }
       );
       assert.strictEqual(resRateLimited.statusCode, 429);
       assert.match(resRateLimited.body.message, /Too many test email requests/);
@@ -134,7 +140,7 @@ async function runTest() {
           "X-Forwarded-For": "198.51.100.99",
         },
       },
-      { email: "target@external.com" }
+      { email: prodTargetEmail }
     );
 
     assert.strictEqual(resProd.statusCode, 403, "Production requests must be blocked with 403 Forbidden");
@@ -152,6 +158,7 @@ async function runTest() {
     process.env.NODE_ENV = originalNodeEnv;
     rateLimiterStore.reset();
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    await prisma.$disconnect().catch(() => {});
   }
 }
 

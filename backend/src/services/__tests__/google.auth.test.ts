@@ -1,6 +1,9 @@
-﻿import assert from "assert";
+﻿import "../../utils/setupTestEnv";
+import assert from "assert";
+import crypto from "crypto";
 import axios from "axios";
 import prisma from "../../lib/prisma";
+import { verifyTestDatabaseIdentity } from "../../utils/testDbGuard";
 import { loginWithGoogle } from "../auth.service";
 
 async function runTest() {
@@ -14,9 +17,13 @@ async function runTest() {
   process.env.GOOGLE_CLIENT_ID = "mock-client-id";
   process.env.GOOGLE_CLIENT_SECRET = "mock-client-secret";
 
-  const targetEmail = `unverified-user-${Date.now()}@example.com`;
+  const runId = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
+  const targetEmail = `unverified-user-${runId}@example.com`;
+  const googleSub = `google-uid-${runId}`;
 
   try {
+    await verifyTestDatabaseIdentity(prisma);
+
     // 1. Mock token exchange to succeed
     (axios as any).post = async (url: string) => {
       if (url === "https://oauth2.googleapis.com/token") {
@@ -30,7 +37,7 @@ async function runTest() {
       if (url === "https://www.googleapis.com/oauth2/v3/userinfo") {
         return {
           data: {
-            sub: "google-uid-12345",
+            sub: googleSub,
             email: targetEmail,
             name: "Unverified User",
             picture: "https://example.com/avatar.png",
@@ -62,7 +69,7 @@ async function runTest() {
       if (url === "https://www.googleapis.com/oauth2/v3/userinfo") {
         return {
           data: {
-            sub: "google-uid-12345",
+            sub: googleSub,
             email: targetEmail,
             name: "Verified User",
             picture: "https://example.com/avatar.png",
@@ -83,17 +90,19 @@ async function runTest() {
     assert.strictEqual(createdUser?.emailVerified, true);
     console.log("   ✓ Verified Google account successfully authenticated and created with emailVerified=true");
 
-    // Clean up created user
-    if (createdUser) {
-      await prisma.user.delete({ where: { id: createdUser.id } });
-    }
-
     console.log("\nAll Google OAuth verification tests passed successfully!");
   } finally {
     axios.post = originalPost;
     axios.get = originalGet;
     process.env.GOOGLE_CLIENT_ID = originalClientId;
     process.env.GOOGLE_CLIENT_SECRET = originalClientSecret;
+
+    try {
+      await prisma.user.deleteMany({ where: { email: targetEmail } });
+    } catch (cleanupErr) {
+      console.warn("Notice: Cleanup of Google auth test user failed:", cleanupErr);
+    }
+    await prisma.$disconnect().catch(() => {});
   }
 }
 

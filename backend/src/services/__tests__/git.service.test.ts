@@ -1,4 +1,5 @@
 import assert from "assert";
+import crypto from "crypto";
 import path from "path";
 import fs from "fs";
 import {
@@ -55,31 +56,36 @@ async function runTests() {
 
   // 4. Dockerfile path & symlink escape checks
   console.log("4. Testing Dockerfile path validation...");
-  const testWorkspace = path.resolve(SCRATCH_ROOT_DIR, "test-workspace-check");
+  const testWorkspace = path.resolve(
+    SCRATCH_ROOT_DIR,
+    `test-workspace-check-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`
+  );
   const testRepoDir = path.join(testWorkspace, "repo");
-  await fs.promises.mkdir(testRepoDir, { recursive: true });
+  try {
+    await fs.promises.mkdir(testRepoDir, { recursive: true });
 
-  const testDockerfilePath = path.join(testRepoDir, "Dockerfile");
-  await fs.promises.writeFile(testDockerfilePath, "FROM node:18\n");
+    const testDockerfilePath = path.join(testRepoDir, "Dockerfile");
+    await fs.promises.writeFile(testDockerfilePath, "FROM node:18\n");
 
-  // Valid Dockerfile
-  const resolved = await assertDockerfilePath(testRepoDir, "Dockerfile");
-  assert.strictEqual(resolved, testDockerfilePath);
+    // Valid Dockerfile
+    const resolved = await assertDockerfilePath(testRepoDir, "Dockerfile");
+    assert.strictEqual(resolved, testDockerfilePath);
 
-  // Traversal attempts
-  await assert.rejects(
-    async () => assertDockerfilePath(testRepoDir, "../../Dockerfile"),
-    /Security violation: Dockerfile path escapes repository/
-  );
+    // Traversal attempts
+    await assert.rejects(
+      async () => assertDockerfilePath(testRepoDir, "../../Dockerfile"),
+      /Security violation: Dockerfile path escapes repository/
+    );
 
-  // Missing Dockerfile
-  await assert.rejects(
-    async () => assertDockerfilePath(testRepoDir, "nonexistent.Dockerfile"),
-    /Dockerfile not found/
-  );
-
-  // Cleanup test workspace
-  await cleanupWorkspace(testWorkspace);
+    // Missing Dockerfile
+    await assert.rejects(
+      async () => assertDockerfilePath(testRepoDir, "nonexistent.Dockerfile"),
+      /Dockerfile not found/
+    );
+  } finally {
+    // Cleanup test workspace even if assertions fail
+    await cleanupWorkspace(testWorkspace).catch(() => {});
+  }
   assert.strictEqual(fs.existsSync(testWorkspace), false);
   console.log("   ✓ Dockerfile path validation & cleanup passed");
 
