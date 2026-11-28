@@ -1,6 +1,17 @@
+import crypto from "crypto";
 import prisma from "../lib/prisma";
-import { deleteDockerImage, cleanupProjectContainers } from "./docker.service";
-import { isDeploymentWorkerEnabled } from "./deployment.worker";
+import {
+  deleteDockerImage,
+  cleanupProjectContainers,
+  DeleteDockerImageResult,
+  CleanupProjectContainersResult,
+} from "./docker.service";
+import { deploymentWorker, isDeploymentWorkerEnabled } from "./deployment.worker";
+import {
+  DEFAULT_DOCKER_CLEANUP_CONCURRENCY,
+  dockerCleanupLimiter,
+  runWithConcurrencyLimit,
+} from "../utils/concurrency";
 
 export interface CreateProjectInput {
   name: string;
@@ -222,49 +233,257 @@ export const updateUserProject = async (
   });
 };
 
-export const deleteUserProject = async (id: string, userId: string) => {
-  const project = await prisma.project.findFirst({
-    where: { id, userId },
-    include: {
-      deployments: {
-        where: {
-          imageTag: { not: null },
-        },
-        select: { imageTag: true },
-      },
-    },
-  });
+const DEFAULT_DELETION_LEASE_TTL_MS = 60_000;
 
-  if (!project) {
+export interface DeleteProjectOptions {
+  cleanupContainersFn?: (projectId: string) => Promise<CleanupProjectContainersResult>;
+  deleteImageFn?: (imageTag: string) => Promise<DeleteDockerImageResult>;
+  concurrency?: number;
+  workerIdleTimeoutMs?: number;
+  leaseTtlMs?: number;
+  leaseRenewMs?: number;
+  onLeaseRenewed?: (holder: string) => void;
+}
+
+async function verifyDeletionLeaseOwnership(lockKey: string, holderToken: string): Promise<boolean> {
+  const rows = await prisma.$queryRaw<Array<{ valid: boolean }>>`
+    SELECT ("holder" = ${holderToken} AND "expiresAt" >= NOW()) AS "valid"
+    FROM "SystemLock"
+    WHERE "key" = ${lockKey};
+  `;
+  if (!rows || rows.length === 0) {
+    return false;
+  }
+  return Boolean(rows[0].valid);
+}
+
+export const deleteUserProject = async (
+  id: string,
+  userId: string,
+  options?: DeleteProjectOptions
+) => {
+  const lockKey = `havn_delete_${id}`;
+  const holderToken = `delete-${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString("hex")}`;
+  const leaseTtlMs = Math.max(200, options?.leaseTtlMs ?? DEFAULT_DELETION_LEASE_TTL_MS);
+  const leaseRenewMs = Math.max(50, options?.leaseRenewMs ?? Math.floor(leaseTtlMs / 3));
+
+  // 1. Atomic deletion fence + durable SystemLock lease under Project FOR UPDATE lock
+  const fence = await prisma.$transaction(
+    async (tx) => {
+      const rows = await tx.$queryRaw<
+        Array<{ id: string; name: string; status: string }>
+      >`
+        SELECT "id", "name", "status"
+        FROM "Project"
+        WHERE "id" = ${id} AND "userId" = ${userId}
+        FOR UPDATE;
+      `;
+
+      if (!rows || rows.length === 0) {
+        return { kind: "not_found" as const };
+      }
+
+      const proj = rows[0];
+
+      const lockRows = await tx.$executeRaw`
+        INSERT INTO "SystemLock" ("key", "holder", "acquiredAt", "expiresAt", "updatedAt")
+        VALUES (${lockKey}, ${holderToken}, NOW(), NOW() + (${leaseTtlMs} * INTERVAL '1 millisecond'), NOW())
+        ON CONFLICT ("key") DO UPDATE
+        SET "holder" = ${holderToken},
+            "acquiredAt" = NOW(),
+            "expiresAt" = NOW() + (${leaseTtlMs} * INTERVAL '1 millisecond'),
+            "updatedAt" = NOW()
+        WHERE "SystemLock"."expiresAt" < NOW();
+      `;
+
+      if (lockRows === 0) {
+        return { kind: "already_deleting" as const };
+      }
+
+      await tx.project.update({
+        where: { id },
+        data: { status: "deleting", liveDeploymentId: null },
+      });
+
+      // Cancel QUEUED deployments so claimNextDeployment skips them
+      await tx.$executeRaw`
+        UPDATE "Deployment"
+        SET
+          "status" = 'CANCELLED'::"DeploymentStatus",
+          "completedAt" = NOW(),
+          "errorMessage" = 'Project deleted by user.',
+          "updatedAt" = NOW()
+        WHERE "projectId" = ${id}
+          AND "status" = 'QUEUED'::"DeploymentStatus";
+      `;
+
+      // Cancel active in-flight deployments and collect IDs for local abort signaling
+      const activeCancelled = await tx.$queryRaw<Array<{ id: string }>>`
+        UPDATE "Deployment"
+        SET
+          "status" = 'CANCELLED'::"DeploymentStatus",
+          "completedAt" = NOW(),
+          "errorMessage" = 'Project deleted by user.',
+          "updatedAt" = NOW()
+        WHERE "projectId" = ${id}
+          AND "status" IN ('INITIALIZING'::"DeploymentStatus", 'BUILDING'::"DeploymentStatus", 'STARTING'::"DeploymentStatus")
+        RETURNING "id";
+      `;
+
+      return {
+        kind: "proceed" as const,
+        project: { id: proj.id, name: proj.name, status: proj.status },
+        activeCancelledIds: activeCancelled.map((r) => r.id),
+      };
+    },
+    { maxWait: 5000, timeout: 10000 }
+  );
+
+  if (fence.kind !== "proceed") {
     return null;
   }
 
-  if (isDeploymentWorkerEnabled()) {
-    // 1. Stop and remove all running/stopped HAVN containers for this project
-    await cleanupProjectContainers(id).catch((err) => {
-      console.warn(`[ProjectService] Could not cleanup containers for project ${id}:`, err);
-    });
+  let leaseLost = false;
+  let renewInFlight = false;
+  const renewTimer = setInterval(() => {
+    if (leaseLost || renewInFlight) return;
+    renewInFlight = true;
+    prisma.$executeRaw`
+      UPDATE "SystemLock"
+      SET "expiresAt" = NOW() + (${leaseTtlMs} * INTERVAL '1 millisecond'), "updatedAt" = NOW()
+      WHERE "key" = ${lockKey}
+        AND "holder" = ${holderToken}
+        AND "expiresAt" >= NOW();
+    `
+      .then((updatedCount) => {
+        if (updatedCount === 0) {
+          leaseLost = true;
+        } else {
+          options?.onLeaseRenewed?.(holderToken);
+        }
+      })
+      .catch(() => {
+        // Transient renewal failure handled by explicit verifyDeletionLeaseOwnership checks
+      })
+      .finally(() => {
+        renewInFlight = false;
+      });
+  }, leaseRenewMs);
+  renewTimer.unref?.();
 
-    // 2. Conservative image pruning: never remove an image still referenced by another project deployment
-    for (const dep of project.deployments) {
-      if (dep.imageTag) {
-        const otherReferences = await prisma.deployment.count({
-          where: {
-            imageTag: dep.imageTag,
-            projectId: { not: id },
-          },
-        });
+  try {
+    // 2. Abort active local worker pipelines (if running in-process) and wait briefly for settlement
+    if (isDeploymentWorkerEnabled()) {
+      deploymentWorker.abortProjectDeployments(id, fence.activeCancelledIds);
+      await deploymentWorker.waitForProjectIdle(id, options?.workerIdleTimeoutMs ?? 5000);
 
-        if (otherReferences === 0) {
-          await deleteDockerImage(dep.imageTag).catch((err) => {
-            console.warn(`[ProjectService] Could not prune image ${dep.imageTag} during project deletion:`, err);
-          });
+      if (leaseLost || !(await verifyDeletionLeaseOwnership(lockKey, holderToken))) {
+        leaseLost = true;
+        throw new Error(`Deletion lease lost for project ${id} before Docker cleanup.`);
+      }
+
+      // Snapshot stable post-settlement deployment imageTags
+      const projectDeployments = await prisma.deployment.findMany({
+        where: {
+          projectId: id,
+          imageTag: { not: null },
+        },
+        select: { imageTag: true },
+      });
+
+      const uniqueImageTags = Array.from(
+        new Set(
+          projectDeployments
+            .map((d) => d.imageTag)
+            .filter((tag): tag is string => typeof tag === "string" && tag.trim().length > 0)
+        )
+      );
+
+      const cleanupContainers = options?.cleanupContainersFn || cleanupProjectContainers;
+      const deleteImage = options?.deleteImageFn || deleteDockerImage;
+      const concurrency = options?.concurrency ?? DEFAULT_DOCKER_CLEANUP_CONCURRENCY;
+
+      // 3. Stop/remove project containers (bounded, global semaphore) AND batch-query cross-project image refs.
+      const [containerCleanupResult, sharedImageRefs] = await Promise.all([
+        cleanupContainers(id).catch((err) => {
+          console.warn(`[ProjectService] Could not cleanup containers for project ${id}:`, err);
+          return { containerIds: [], failed: [{ containerId: "*", error: String(err) }] };
+        }),
+        uniqueImageTags.length > 0
+          ? prisma.deployment.findMany({
+              where: {
+                imageTag: { in: uniqueImageTags },
+                projectId: { not: id },
+              },
+              select: { imageTag: true },
+              distinct: ["imageTag"],
+            })
+          : Promise.resolve([]),
+      ]);
+
+      if (containerCleanupResult.failed.length > 0) {
+        console.warn(
+          `[ProjectService] ${containerCleanupResult.failed.length} container cleanup failure(s) for project ${id}:`,
+          containerCleanupResult.failed
+        );
+      }
+
+      if (leaseLost || !(await verifyDeletionLeaseOwnership(lockKey, holderToken))) {
+        leaseLost = true;
+        throw new Error(`Deletion lease lost for project ${id} before image pruning.`);
+      }
+
+      const sharedTagSet = new Set(
+        sharedImageRefs.map((r) => r.imageTag).filter((t): t is string => Boolean(t))
+      );
+      const prunableImageTags = uniqueImageTags.filter((tag) => !sharedTagSet.has(tag));
+
+      if (prunableImageTags.length > 0) {
+        const imageResults = await runWithConcurrencyLimit(
+          prunableImageTags,
+          concurrency,
+          (tag) => deleteImage(tag),
+          dockerCleanupLimiter
+        );
+        const failedImages: Array<{ tag: string; error: string }> = [];
+        for (let i = 0; i < imageResults.length; i++) {
+          const res = imageResults[i];
+          if (res.status === "rejected") {
+            failedImages.push({ tag: prunableImageTags[i], error: String(res.reason) });
+          } else if (!res.value.deleted && !res.value.notFound && res.value.error) {
+            failedImages.push({ tag: prunableImageTags[i], error: res.value.error });
+          }
+        }
+        if (failedImages.length > 0) {
+          console.warn(
+            `[ProjectService] ${failedImages.length} image prune failure(s) for project ${id}:`,
+            failedImages
+          );
         }
       }
     }
-  }
 
-  return await prisma.project.delete({
-    where: { id },
-  });
+    if (leaseLost || !(await verifyDeletionLeaseOwnership(lockKey, holderToken))) {
+      leaseLost = true;
+      throw new Error(`Deletion lease lost for project ${id} before final database deletion.`);
+    }
+
+    // 4. Idempotent deletion: returns null if another process already removed the row
+    const deleted = await prisma.project.deleteMany({
+      where: { id, userId },
+    });
+
+    if (deleted.count === 0) {
+      return null;
+    }
+
+    return fence.project;
+  } finally {
+    clearInterval(renewTimer);
+    // Conditional release: never delete or overwrite a newer owner's lease
+    await prisma.$executeRaw`
+      DELETE FROM "SystemLock"
+      WHERE "key" = ${lockKey} AND "holder" = ${holderToken};
+    `.catch(() => {});
+  }
 };

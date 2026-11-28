@@ -15,7 +15,14 @@ import {
   inspectDockerImageSize,
   listManagedContainers,
   ManagedContainerInfo,
+  listManagedImages,
+  ManagedImageInfo,
 } from "./docker.service";
+import {
+  DEFAULT_DOCKER_CLEANUP_CONCURRENCY,
+  dockerCleanupLimiter,
+  runWithConcurrencyLimit,
+} from "../utils/concurrency";
 import { sanitizeErrorMessage } from "../utils/sanitizer";
 import { cleanupWorkspace } from "./git.service";
 import { decryptToken } from "../utils/crypto";
@@ -66,6 +73,7 @@ export async function syncProjectStatus(
   await prisma.project.updateMany({
     where: {
       id: projectId,
+      status: { not: "deleting" },
       deployments: {
         none: {
           createdAt: { gt: deploymentCreatedAt },
@@ -98,6 +106,7 @@ export class DeploymentWorker {
   private recoveryTimer: NodeJS.Timeout | null = null;
   private reconcileTimer: NodeJS.Timeout | null = null;
   private activeAborts = new Map<string, AbortController>();
+  private activeProjectIds = new Map<string, string>();
   private heartbeatTimers = new Map<string, NodeJS.Timeout>();
   private prepareWorkspaceFn: PrepareWorkspaceFn;
   private inspectImageSizeFn: (tag: string) => Promise<number>;
@@ -133,6 +142,44 @@ export class DeploymentWorker {
 
   public hasActiveAbort(deploymentId: string): boolean {
     return this.activeAborts.has(deploymentId);
+  }
+
+  /**
+   * Aborts all in-memory active pipelines belonging to a deleting project.
+   */
+  public abortProjectDeployments(projectId: string, deploymentIds: string[] = []): number {
+    const idSet = new Set(deploymentIds);
+    let aborted = 0;
+    for (const [depId, controller] of this.activeAborts.entries()) {
+      if (idSet.has(depId) || this.activeProjectIds.get(depId) === projectId) {
+        controller.abort();
+        aborted++;
+      }
+    }
+    return aborted;
+  }
+
+  /**
+   * Waits briefly for active local pipelines on a deleting project to settle and exit.
+   */
+  public async waitForProjectIdle(projectId: string, timeoutMs = 5000): Promise<boolean> {
+    const hasActive = () => {
+      for (const projId of this.activeProjectIds.values()) {
+        if (projId === projectId) return true;
+      }
+      return false;
+    };
+
+    if (!hasActive()) {
+      return true;
+    }
+
+    const deadline = Date.now() + timeoutMs;
+    while (hasActive() && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+
+    return !hasActive();
   }
 
   /**
@@ -241,6 +288,12 @@ export class DeploymentWorker {
         SELECT "id"
         FROM "Deployment"
         WHERE "status" = 'QUEUED'::"DeploymentStatus"
+          AND EXISTS (
+            SELECT 1
+            FROM "Project" p
+            WHERE p."id" = "Deployment"."projectId"
+              AND p."status" <> 'deleting'
+          )
         ORDER BY "updatedAt" ASC, "createdAt" ASC
         LIMIT 1
         FOR UPDATE SKIP LOCKED
@@ -334,6 +387,21 @@ export class DeploymentWorker {
       return;
     }
 
+    if (project.status === "deleting") {
+      await prisma.deployment.updateMany({
+        where: {
+          id: deploymentId,
+          status: { in: ["QUEUED", "INITIALIZING", "BUILDING", "STARTING"] },
+        },
+        data: {
+          status: "CANCELLED",
+          completedAt: new Date(),
+          errorMessage: "Project deleted by user.",
+        },
+      });
+      return;
+    }
+
     const userId = project.user.id;
     const githubAccount = project.user.githubAccount;
     const githubToken = githubAccount?.accessToken ? decryptToken(githubAccount.accessToken) : undefined;
@@ -341,6 +409,7 @@ export class DeploymentWorker {
     // 2. Setup AbortController for race-safe cancellation
     const abortController = new AbortController();
     this.activeAborts.set(deploymentId, abortController);
+    this.activeProjectIds.set(deploymentId, projectId);
 
     try {
       // 3. Start heartbeat timer
@@ -476,6 +545,7 @@ export class DeploymentWorker {
       // 7. Cleanup in-memory registry & heartbeat across all paths (including cached-image fast path)
       this.stopHeartbeat(deploymentId);
       this.activeAborts.delete(deploymentId);
+      this.activeProjectIds.delete(deploymentId);
     }
   }
 
@@ -694,7 +764,9 @@ export class DeploymentWorker {
     }>,
     targetOptions?: { deploymentId?: string; projectId?: string },
     listContainersOverride?: () => Promise<ManagedContainerInfo[]>,
-    stopOverride?: (containerName: string) => Promise<void>
+    stopOverride?: (containerName: string) => Promise<void>,
+    listImagesOverride?: () => Promise<ManagedImageInfo[]>,
+    deleteImageOverride?: (imageTag: string) => Promise<any>
   ): Promise<number> {
     if (this.isReconciling || this.isExecutionDisabled()) {
       return 0;
@@ -864,6 +936,79 @@ export class DeploymentWorker {
           }
         }
       }
+
+      // Clean up orphaned HAVN-labeled Docker images whose Deployment/Project no longer exists (or is deleting),
+      // only when verifiable ownership labels (managed-by=havn, project-id, deployment-id) are present
+      // and no existing deployment references the imageTag.
+      if (!targetOptions || listImagesOverride) {
+        const listImages = listImagesOverride || listManagedImages;
+        const removeImage = deleteImageOverride || deleteDockerImage;
+        const managedImages = await listImages().catch(() => []);
+
+        const candidateImages = managedImages.filter((img) => {
+          if (!img.projectId || !img.deploymentId || !img.imageTag) {
+            return false;
+          }
+          if (this.activeAborts.has(img.deploymentId)) {
+            return false;
+          }
+          if (targetOptions?.deploymentId && img.deploymentId !== targetOptions.deploymentId) {
+            return false;
+          }
+          if (targetOptions?.projectId && img.projectId !== targetOptions.projectId) {
+            return false;
+          }
+          return true;
+        });
+
+        if (candidateImages.length > 0) {
+          const depIds = Array.from(new Set(candidateImages.map((i) => i.deploymentId)));
+          const imgTags = Array.from(new Set(candidateImages.map((i) => i.imageTag)));
+
+          const existingDeployments = await prisma.deployment.findMany({
+            where: {
+              OR: [
+                { id: { in: depIds } },
+                { imageTag: { in: imgTags } },
+              ],
+            },
+            select: {
+              id: true,
+              imageTag: true,
+              project: { select: { status: true } },
+            },
+          });
+
+          const depById = new Map(existingDeployments.map((d) => [d.id, d]));
+          const activeTagSet = new Set(
+            existingDeployments
+              .filter((d) => d.project?.status !== "deleting")
+              .map((d) => d.imageTag)
+              .filter((t): t is string => Boolean(t))
+          );
+
+          const orphanTags = Array.from(
+            new Set(
+              candidateImages
+                .filter((img) => {
+                  const dep = depById.get(img.deploymentId);
+                  const isOrphanedDeployment = !dep || dep.project?.status === "deleting";
+                  return isOrphanedDeployment && !activeTagSet.has(img.imageTag);
+                })
+                .map((img) => img.imageTag)
+            )
+          );
+
+          if (orphanTags.length > 0) {
+            await runWithConcurrencyLimit(
+              orphanTags,
+              DEFAULT_DOCKER_CLEANUP_CONCURRENCY,
+              (tag) => removeImage(tag),
+              dockerCleanupLimiter
+            );
+          }
+        }
+      }
     } catch (err: any) {
       console.error(`[DeploymentWorker ${this.workerId}] Error during runtime reconciliation:`, err);
     } finally {
@@ -1008,6 +1153,10 @@ export class DeploymentWorker {
       }
 
       const project = projects[0];
+
+      if (project.status === "deleting") {
+        return { promoted: false, reason: "Project is being deleted", alreadyTerminal: false, retiredIds: [] };
+      }
 
       // 2. Invariant: Check if a newer deployment has already been promoted and is currently live
       if (project.liveDeploymentId && project.liveDeploymentId !== deploymentId) {

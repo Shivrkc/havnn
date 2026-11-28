@@ -5,6 +5,11 @@ import readline from "readline";
 import prisma from "../lib/prisma";
 import { LogStream } from "@prisma/client";
 import { allocateLogSequenceRange } from "./logSequence.service";
+import {
+  DEFAULT_DOCKER_CLEANUP_CONCURRENCY,
+  dockerCleanupLimiter,
+  runWithConcurrencyLimit,
+} from "../utils/concurrency";
 import { BuildContext, assertWorkspaceBoundary, cleanupWorkspace } from "./git.service";
 import {
   DOCKER_BUILD_TIMEOUT_MS,
@@ -310,19 +315,31 @@ export async function inspectDockerImageSize(
   });
 }
 
+export interface DeleteDockerImageResult {
+  deleted: boolean;
+  notFound?: boolean;
+  error?: string;
+}
+
 /**
  * Deletes a Docker image from the local daemon.
+ * Never throws; returns structured status so callers can report real failures accurately.
  */
 export async function deleteDockerImage(
   imageTag: string,
   timeoutMs: number = DOCKER_RMI_TIMEOUT_MS
-): Promise<void> {
+): Promise<DeleteDockerImageResult> {
   return new Promise((resolve) => {
     let isSettled = false;
+    let stderr = "";
 
     const child = spawn("docker", ["rmi", "--force", imageTag], {
       shell: false,
       windowsHide: true,
+    });
+
+    child.stderr?.on("data", (chunk: Buffer) => {
+      stderr += chunk.toString("utf8");
     });
 
     const timer = setTimeout(() => {
@@ -331,8 +348,9 @@ export async function deleteDockerImage(
         if (child.pid) {
           terminateProcessTree(child.pid);
         }
-        console.warn(`[SYSTEM] docker rmi for ${imageTag} timed out after ${Math.round(timeoutMs / 1000)}s.`);
-        resolve();
+        const msg = `docker rmi for ${imageTag} timed out after ${Math.round(timeoutMs / 1000)}s.`;
+        console.warn(`[SYSTEM] ${msg}`);
+        resolve({ deleted: false, error: msg });
       }
     }, timeoutMs);
 
@@ -340,16 +358,25 @@ export async function deleteDockerImage(
       if (!isSettled) {
         isSettled = true;
         clearTimeout(timer);
-        console.warn(`[SYSTEM] Failed to spawn docker rmi for ${imageTag}: ${err.message}`);
-        resolve();
+        const msg = `Failed to spawn docker rmi for ${imageTag}: ${err.message}`;
+        console.warn(`[SYSTEM] ${msg}`);
+        resolve({ deleted: false, error: msg });
       }
     });
 
-    child.on("close", () => {
+    child.on("close", (code) => {
       if (!isSettled) {
         isSettled = true;
         clearTimeout(timer);
-        resolve();
+        if (code === 0) {
+          resolve({ deleted: true });
+        } else if (stderr.includes("No such image") || stderr.includes("not found")) {
+          resolve({ deleted: false, notFound: true });
+        } else {
+          const msg = stderr.trim() || `docker rmi for ${imageTag} exited with code ${code}`;
+          console.warn(`[SYSTEM] ${msg}`);
+          resolve({ deleted: false, error: msg });
+        }
       }
     });
   });
@@ -439,6 +466,7 @@ export async function executeDockerBuild(
         await prisma.project.updateMany({
           where: {
             id: dep.projectId,
+            status: { not: "deleting" },
             deployments: {
               none: {
                 createdAt: { gt: dep.createdAt },
@@ -469,6 +497,7 @@ export async function executeDockerBuild(
           .updateMany({
             where: {
               id: depRecord.projectId,
+              status: { not: "deleting" },
               deployments: {
                 none: {
                   createdAt: { gt: depRecord.createdAt },
@@ -502,11 +531,14 @@ export async function executeDockerBuild(
       DOCKER_CONFIG: process.env.DOCKER_CONFIG,
     };
 
-    // 4. Construct approved Docker build CLI arguments
+    // 4. Construct approved Docker build CLI arguments with verifiable HAVN ownership labels
     const dockerArgs = [
       "build",
       "--file", path.resolve(repoDir, dockerfilePath),
       "--tag", imageTag,
+      "--label", "managed-by=havn",
+      "--label", `deployment-id=${deploymentId}`,
+      ...(depRecord?.projectId ? ["--label", `project-id=${depRecord.projectId}`] : []),
       "--load",
       "--progress", "plain",
       "--no-cache",
@@ -643,7 +675,12 @@ export async function executeDockerBuild(
       const durationMs = completedAt.getTime() - startedAt.getTime();
       const sanitizedErr = sanitizeErrorMessage(procErr, tokenToRedact);
 
-      await Promise.all([logBatcher.flushAll(), projectBuildingPromise]);
+      await Promise.all([
+        logBatcher.flushAll().catch((flushErr) => {
+          console.warn("Log flush skipped/failed during build abort:", flushErr?.message || flushErr);
+        }),
+        projectBuildingPromise,
+      ]);
 
       const isCancelled = options?.abortSignal?.aborted || sanitizedErr.includes("cancelled by user");
 
@@ -662,6 +699,7 @@ export async function executeDockerBuild(
           ? prisma.project.updateMany({
               where: {
                 id: depRecord.projectId,
+                status: { not: "deleting" },
                 deployments: {
                   none: {
                     createdAt: { gt: depRecord.createdAt },
@@ -672,6 +710,15 @@ export async function executeDockerBuild(
             })
           : Promise.resolve(),
       ]);
+
+      if (isCancelled) {
+        const otherRefs = await prisma.deployment
+          .count({ where: { imageTag, id: { not: deploymentId } } })
+          .catch(() => 0);
+        if (otherRefs === 0) {
+          await deleteDockerImage(imageTag).catch(() => {});
+        }
+      }
 
       throw new Error(sanitizedErr);
     }
@@ -700,6 +747,7 @@ export async function executeDockerBuild(
         await prisma.project.updateMany({
           where: {
             id: depRecord.projectId,
+            status: { not: "deleting" },
             deployments: {
               none: {
                 createdAt: { gt: depRecord.createdAt },
@@ -740,6 +788,7 @@ export async function executeDockerBuild(
         await prisma.project.updateMany({
           where: {
             id: depRecord.projectId,
+            status: { not: "deleting" },
             deployments: {
               none: {
                 createdAt: { gt: depRecord.createdAt },
@@ -778,6 +827,7 @@ export async function executeDockerBuild(
         await prisma.project.updateMany({
           where: {
             id: depRecord.projectId,
+            status: { not: "deleting" },
             deployments: {
               none: {
                 createdAt: { gt: depRecord.createdAt },
@@ -809,8 +859,12 @@ export async function executeDockerBuild(
     );
     await logBatcher.flushAll();
 
-    await prisma.deployment.update({
-      where: { id: deploymentId },
+    const builtUpdate = await prisma.deployment.updateMany({
+      where: {
+        id: deploymentId,
+        status: { not: "CANCELLED" },
+        project: { status: { not: "deleting" } },
+      },
       data: {
         status: "BUILT",
         completedAt,
@@ -819,6 +873,16 @@ export async function executeDockerBuild(
         errorMessage: null,
       },
     });
+
+    if (builtUpdate.count === 0) {
+      const otherRefs = await prisma.deployment
+        .count({ where: { imageTag, id: { not: deploymentId } } })
+        .catch(() => 0);
+      if (otherRefs === 0) {
+        await deleteDockerImage(imageTag).catch(() => {});
+      }
+      throw new Error("Deployment cancelled by user.");
+    }
 
     if (depRecord) {
       await prisma.project.updateMany({
@@ -1479,10 +1543,19 @@ export async function listManagedContainers(
   });
 }
 
+export interface ManagedImageInfo {
+  imageTag: string;
+  projectId: string;
+  deploymentId: string;
+}
+
 /**
- * Cleans up all HAVN-managed containers for a given project.
+ * Lists all HAVN-managed Docker images with explicit project-id and deployment-id labels.
+ * Safely returns [] if Docker is unavailable.
  */
-export async function cleanupProjectContainers(projectId: string): Promise<string[]> {
+export async function listManagedImages(
+  timeoutMs = DOCKER_INSPECT_TIMEOUT_MS
+): Promise<ManagedImageInfo[]> {
   return new Promise((resolve) => {
     let stdout = "";
     let isSettled = false;
@@ -1490,14 +1563,20 @@ export async function cleanupProjectContainers(projectId: string): Promise<strin
     const child = spawn(
       "docker",
       [
-        "ps",
-        "-a",
+        "images",
         "--filter", "label=managed-by=havn",
-        "--filter", `label=project-id=${projectId}`,
-        "--format", "{{.ID}}",
+        "--format", "{{.Repository}}:{{.Tag}}\t{{.Label \"project-id\"}}\t{{.Label \"deployment-id\"}}",
       ],
       { shell: false, windowsHide: true }
     );
+
+    const timer = setTimeout(() => {
+      if (!isSettled) {
+        isSettled = true;
+        if (child.pid) terminateProcessTree(child.pid);
+        resolve([]);
+      }
+    }, timeoutMs);
 
     child.stdout.on("data", (chunk: Buffer) => {
       stdout += chunk.toString("utf8");
@@ -1506,23 +1585,118 @@ export async function cleanupProjectContainers(projectId: string): Promise<strin
     child.on("error", () => {
       if (!isSettled) {
         isSettled = true;
+        clearTimeout(timer);
         resolve([]);
       }
     });
 
-    child.on("close", async () => {
+    child.on("close", (code) => {
       if (!isSettled) {
         isSettled = true;
-        const containerIds = stdout
-          .split("\n")
-          .map((s) => s.trim())
-          .filter(Boolean);
-
-        for (const cid of containerIds) {
-          await stopDockerContainer(cid).catch(() => {});
+        clearTimeout(timer);
+        if (code !== 0) {
+          return resolve([]);
         }
-        resolve(containerIds);
+        const images: ManagedImageInfo[] = stdout
+          .split("\n")
+          .map((line) => line.trim())
+          .filter(Boolean)
+          .map((line) => {
+            const [imageTag = "", projectId = "", deploymentId = ""] = line.split("\t");
+            return { imageTag, projectId, deploymentId };
+          })
+          .filter(
+            (item) =>
+              item.imageTag.length > 0 &&
+              !item.imageTag.includes("<none>") &&
+              item.projectId.length > 0 &&
+              item.deploymentId.length > 0
+          );
+        resolve(images);
       }
     });
   });
+}
+
+export interface CleanupProjectContainersResult {
+  containerIds: string[];
+  failed: Array<{ containerId: string; error: string }>;
+}
+
+/**
+ * Cleans up all HAVN-managed containers for a given project using bounded concurrency.
+ */
+export async function cleanupProjectContainers(
+  projectId: string,
+  options?: {
+    listFn?: (projectId: string) => Promise<string[]>;
+    stopFn?: (containerId: string) => Promise<void>;
+    concurrency?: number;
+  }
+): Promise<CleanupProjectContainersResult> {
+  const listProjectContainers =
+    options?.listFn ||
+    ((targetProjectId: string) =>
+      new Promise<string[]>((resolve) => {
+        let stdout = "";
+        let isSettled = false;
+
+        const child = spawn(
+          "docker",
+          [
+            "ps",
+            "-a",
+            "--filter", "label=managed-by=havn",
+            "--filter", `label=project-id=${targetProjectId}`,
+            "--format", "{{.ID}}",
+          ],
+          { shell: false, windowsHide: true }
+        );
+
+        child.stdout.on("data", (chunk: Buffer) => {
+          stdout += chunk.toString("utf8");
+        });
+
+        child.on("error", () => {
+          if (!isSettled) {
+            isSettled = true;
+            resolve([]);
+          }
+        });
+
+        child.on("close", () => {
+          if (!isSettled) {
+            isSettled = true;
+            resolve(
+              stdout
+                .split("\n")
+                .map((s) => s.trim())
+                .filter(Boolean)
+            );
+          }
+        });
+      }));
+
+  const containerIds = await listProjectContainers(projectId);
+  const stopFn = options?.stopFn || stopDockerContainer;
+  const concurrency = options?.concurrency ?? DEFAULT_DOCKER_CLEANUP_CONCURRENCY;
+
+  const settled = await runWithConcurrencyLimit(
+    containerIds,
+    concurrency,
+    (cid) => stopFn(cid),
+    dockerCleanupLimiter
+  );
+  const failed: Array<{ containerId: string; error: string }> = [];
+
+  for (let i = 0; i < settled.length; i++) {
+    const res = settled[i];
+    if (res.status === "rejected") {
+      const error = res.reason instanceof Error ? res.reason.message : String(res.reason);
+      failed.push({ containerId: containerIds[i], error });
+      console.warn(`[DockerCleanup] Failed to stop/remove container ${containerIds[i]} for project ${projectId}: ${error}`);
+    }
+  }
+
+  return { containerIds, failed };
 }

@@ -49,7 +49,7 @@ export const createDeployment = async (req: AuthRequest, res: Response) => {
       }),
       prisma.project.findFirst({
         where: { id: projectId, userId },
-        select: { id: true, repositoryName: true, repositoryUrl: true, branch: true },
+        select: { id: true, repositoryName: true, repositoryUrl: true, branch: true, status: true },
       }),
     ]);
 
@@ -64,6 +64,13 @@ export const createDeployment = async (req: AuthRequest, res: Response) => {
       return res.status(404).json({
         success: false,
         message: "Project not found or access denied.",
+      });
+    }
+
+    if (projectPreview.status === "deleting") {
+      return res.status(409).json({
+        success: false,
+        message: "Project is currently being deleted.",
       });
     }
 
@@ -111,9 +118,9 @@ export const createDeployment = async (req: AuthRequest, res: Response) => {
         const txResult = await prisma.$transaction(async (tx) => {
           // Exclusively lock Project row
           const projects = await tx.$queryRaw<
-            Array<{ id: string; repositoryName: string | null; repositoryUrl: string | null; branch: string | null }>
+            Array<{ id: string; repositoryName: string | null; repositoryUrl: string | null; branch: string | null; status: string }>
           >`
-            SELECT "id", "repositoryName", "repositoryUrl", "branch"
+            SELECT "id", "repositoryName", "repositoryUrl", "branch", "status"
             FROM "Project"
             WHERE "id" = ${projectId} AND "userId" = ${userId}
             FOR UPDATE;
@@ -124,6 +131,9 @@ export const createDeployment = async (req: AuthRequest, res: Response) => {
           }
 
           const project = projects[0];
+          if (project.status === "deleting") {
+            throw { status: 409, message: "Project is currently being deleted." };
+          }
           const lockedBranch = customBranchTrimmed || project.branch || "main";
 
           // Prevent TOCTOU race if Project config mutated before FOR UPDATE lock; exit lock before revalidating
@@ -835,7 +845,7 @@ export const restartDeploymentHandler = async (
     const claimUpdate = await prisma.deployment.updateMany({
       where: {
         id: deploymentId,
-        project: { userId },
+        project: { userId, status: { not: "deleting" } },
         status: { in: ["STOPPED", "CRASHED"] },
       },
       data: {
@@ -852,11 +862,18 @@ export const restartDeploymentHandler = async (
           id: deploymentId,
           project: { userId },
         },
-        select: { status: true },
+        select: { status: true, project: { select: { status: true } } },
       });
 
       if (!deployment) {
         return res.status(404).json({ success: false, message: "Deployment not found or access denied." });
+      }
+
+      if (deployment.project?.status === "deleting") {
+        return res.status(409).json({
+          success: false,
+          message: "Cannot restart deployment while project is being deleted.",
+        });
       }
 
       if (deployment.status !== "STOPPED" && deployment.status !== "CRASHED") {
