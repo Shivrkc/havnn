@@ -10,6 +10,7 @@ import {
   consumeOAuthExchangeCode,
   clearOAuthStateStore,
   clearOAuthExchangeStore,
+  resetOAuthCleanupThrottle,
 } from "../auth.service";
 import {
   googleCallback,
@@ -209,6 +210,76 @@ async function runTest() {
     assert.strictEqual(decodedFalse.exp - decodedFalse.iat, 86400, "rememberMe: false must yield 1d token");
     assert.strictEqual(decodedTrue.exp - decodedTrue.iat, 604800, "rememberMe: true must yield 7d token");
     console.log("   ✓ rememberMe correctly defaults to 1d (86400s) and only extends to 7d (604800s) on explicit true");
+
+    // --------------------------------------------------------------------------
+    // 6. Unit Tests: OAuth Cleanup Throttling & Expired Token Rejection
+    // --------------------------------------------------------------------------
+    console.log("9. Testing OAuth cleanup throttling & expired token rejection...");
+    resetOAuthCleanupThrottle();
+    const origStateDeleteMany = prisma.oAuthState.deleteMany.bind(prisma.oAuthState);
+    const origExchangeDeleteMany = prisma.oAuthExchange.deleteMany.bind(prisma.oAuthExchange);
+    let statePruneCalls = 0;
+    let exchangePruneCalls = 0;
+
+    try {
+      (prisma.oAuthState as any).deleteMany = async (args: any) => {
+        if (args?.where?.expiresAt?.lte) {
+          statePruneCalls++;
+          // Simulate cleanup DB error on first prune to confirm no unhandled rejection
+          throw new Error("Simulated prune failure");
+        }
+        return origStateDeleteMany(args);
+      };
+      (prisma.oAuthExchange as any).deleteMany = async (args: any) => {
+        if (args?.where?.expiresAt?.lte) {
+          exchangePruneCalls++;
+          throw new Error("Simulated exchange prune failure");
+        }
+        return origExchangeDeleteMany(args);
+      };
+
+      const s1 = await generateOAuthState("google");
+      const s2 = await generateOAuthState("google");
+      const s3 = await generateOAuthState("github");
+      createdStates.push(s1, s2, s3);
+      assert.strictEqual(statePruneCalls, 1, "OAuthState cleanup must throttle to 1 call within window");
+
+      const c1 = await createOAuthExchangeCode(mockToken, mockUser);
+      const c2 = await createOAuthExchangeCode(mockToken, mockUser);
+      const c3 = await createOAuthExchangeCode(mockToken, mockUser);
+      createdExchangeCodes.push(c1, c2, c3);
+      assert.strictEqual(exchangePruneCalls, 1, "OAuthExchange cleanup must throttle to 1 call within window");
+    } finally {
+      (prisma.oAuthState as any).deleteMany = origStateDeleteMany;
+      (prisma.oAuthExchange as any).deleteMany = origExchangeDeleteMany;
+    }
+
+    // Expired OAuthState & OAuthExchange must still be rejected even when cleanup is throttled
+    const expiredRawState = crypto.randomBytes(32).toString("hex");
+    const expiredStateHash = crypto.createHash("sha256").update(expiredRawState).digest("hex");
+    createdStates.push(expiredRawState);
+    await prisma.oAuthState.create({
+      data: {
+        stateHash: expiredStateHash,
+        provider: "google",
+        expiresAt: new Date(Date.now() - 1000),
+      },
+    });
+    assert.strictEqual(await validateOAuthState(expiredRawState, "google"), false, "Expired OAuthState must be rejected");
+
+    const expiredRawCode = crypto.randomBytes(32).toString("hex");
+    const expiredCodeHash = crypto.createHash("sha256").update(expiredRawCode).digest("hex");
+    createdExchangeCodes.push(expiredRawCode);
+    await prisma.oAuthExchange.create({
+      data: {
+        codeHash: expiredCodeHash,
+        token: mockToken,
+        user: mockUser,
+        expiresAt: new Date(Date.now() - 1000),
+      },
+    });
+    assert.strictEqual(await consumeOAuthExchangeCode(expiredRawCode), null, "Expired OAuthExchange must be rejected");
+    console.log("   ✓ OAuth cleanup throttled (1 prune per window), errors isolated, and expired tokens rejected");
 
     console.log("\nAll OAuth State CSRF & One-Time Exchange Code & Session Expiry tests passed successfully!");
   } finally {

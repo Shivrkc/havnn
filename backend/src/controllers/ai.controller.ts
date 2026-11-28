@@ -16,6 +16,18 @@ import { classifyQuestionScope } from "../services/ai-scope.router";
  */
 class AiRateLimiter {
   private userRequests = new Map<string, number[]>();
+  private sweepInterval: NodeJS.Timeout | null = null;
+
+  constructor() {
+    // Periodic sweep every 5 minutes to evict inactive user entries
+    this.sweepInterval = setInterval(() => {
+      this.cleanup();
+    }, 5 * 60 * 1000);
+
+    if (this.sweepInterval.unref) {
+      this.sweepInterval.unref();
+    }
+  }
 
   public isAllowed(userId: string): { allowed: boolean; retryAfterSec?: number } {
     const now = Date.now();
@@ -37,7 +49,31 @@ class AiRateLimiter {
     return { allowed: true };
   }
 
+  public cleanup(now: number = Date.now()): void {
+    const windowStart = now - AI_RATE_LIMIT_WINDOW_MS;
+    for (const [userId, timestamps] of this.userRequests.entries()) {
+      const recent = timestamps.filter((t) => t > windowStart);
+      if (recent.length === 0) {
+        this.userRequests.delete(userId);
+      } else if (recent.length !== timestamps.length) {
+        this.userRequests.set(userId, recent);
+      }
+    }
+  }
+
+  public getTrackedUserCount(): number {
+    return this.userRequests.size;
+  }
+
   public reset(): void {
+    this.userRequests.clear();
+  }
+
+  public destroy(): void {
+    if (this.sweepInterval) {
+      clearInterval(this.sweepInterval);
+      this.sweepInterval = null;
+    }
     this.userRequests.clear();
   }
 }

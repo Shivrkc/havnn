@@ -457,7 +457,7 @@ export const loginWithGithub = async (code: string) => {
         });
 
         return newUser;
-      });
+      }, { maxWait: 5000 });
     }
   }
 
@@ -738,9 +738,23 @@ export const changePassword = async (
     throw new Error("New password must not exceed 128 characters.");
   }
 
-  const isSamePassword = await bcrypt.compare(newPassword, user.password);
-  if (isSamePassword) {
+  if (newPassword === currentPassword) {
     throw new Error("New password cannot be the same as your current password.");
+  }
+
+  // Bcrypt truncates inputs at 72 UTF-8 bytes (and may stop at NUL); only run a
+  // second bcrypt.compare when two distinct strings could collide under truncation.
+  const mightCollideInBcrypt =
+    (Buffer.byteLength(currentPassword, "utf8") >= 72 &&
+      Buffer.byteLength(newPassword, "utf8") >= 72) ||
+    currentPassword.includes("\0") ||
+    newPassword.includes("\0");
+
+  if (mightCollideInBcrypt) {
+    const isSamePassword = await bcrypt.compare(newPassword, user.password);
+    if (isSamePassword) {
+      throw new Error("New password cannot be the same as your current password.");
+    }
   }
 
   const hashedPassword = await bcrypt.hash(newPassword, 10);
@@ -777,6 +791,14 @@ interface OAuthExchangeRecord {
 
 const oauthStateStore = new Map<string, OAuthStateRecord>();
 const oauthExchangeStore = new Map<string, OAuthExchangeRecord>();
+const OAUTH_CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
+let lastOAuthStateCleanupAt = 0;
+let lastOAuthExchangeCleanupAt = 0;
+
+export const resetOAuthCleanupThrottle = (): void => {
+  lastOAuthStateCleanupAt = 0;
+  lastOAuthExchangeCleanupAt = 0;
+};
 
 export const generateOAuthState = async (
   provider: "google" | "github"
@@ -801,12 +823,17 @@ export const generateOAuthState = async (
   });
 
   try {
-    // Prune expired states in DB
-    await prisma.oAuthState.deleteMany({
-      where: {
-        expiresAt: { lte: new Date() },
-      },
-    });
+    // Throttled non-blocking expired-state pruning (at most once per 5 minutes per API process)
+    if (now - lastOAuthStateCleanupAt >= OAUTH_CLEANUP_INTERVAL_MS) {
+      lastOAuthStateCleanupAt = now;
+      void Promise.resolve(
+        prisma.oAuthState.deleteMany({
+          where: {
+            expiresAt: { lte: new Date(now) },
+          },
+        })
+      ).catch(() => {});
+    }
 
     await prisma.oAuthState.create({
       data: {
@@ -929,12 +956,17 @@ export const createOAuthExchangeCode = async (
   });
 
   try {
-    // Prune expired codes in DB
-    await prisma.oAuthExchange.deleteMany({
-      where: {
-        expiresAt: { lte: new Date() },
-      },
-    });
+    // Throttled non-blocking expired-code pruning (at most once per 5 minutes per API process)
+    if (now - lastOAuthExchangeCleanupAt >= OAUTH_CLEANUP_INTERVAL_MS) {
+      lastOAuthExchangeCleanupAt = now;
+      void Promise.resolve(
+        prisma.oAuthExchange.deleteMany({
+          where: {
+            expiresAt: { lte: new Date(now) },
+          },
+        })
+      ).catch(() => {});
+    }
 
     await prisma.oAuthExchange.create({
       data: {

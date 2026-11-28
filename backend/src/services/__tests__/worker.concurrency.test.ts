@@ -2,6 +2,8 @@ import "../../utils/setupTestEnv";
 import assert from "assert";
 import { DeploymentWorker } from "../deployment.worker";
 import { Deployment } from "@prisma/client";
+import prisma from "../../lib/prisma";
+import { dockerCleanupLimiter } from "../../utils/concurrency";
 
 async function runTest() {
   console.log("Starting DeploymentWorker Concurrency & Race Condition Regression Tests...\n");
@@ -119,6 +121,120 @@ async function runTest() {
     assert.strictEqual(secondJobProcessed, true, "Worker should process subsequent jobs");
     assert.strictEqual((worker as any).isProcessing, false, "Worker should finish with isProcessing false");
     console.log("   ✓ Worker correctly processed subsequent job and remained unstuck");
+
+    // --------------------------------------------------------------------------
+    // 5. Reconciler bounded concurrency (<= 4), error isolation & active/deleting protection
+    // --------------------------------------------------------------------------
+    console.log("\n5. Testing reconciler bounded concurrency (<=4), error isolation & protections...");
+    const origExecuteRaw = prisma.$executeRaw.bind(prisma);
+    const origDepFindMany = prisma.deployment.findMany.bind(prisma.deployment);
+    const origDepUpdateMany = prisma.deployment.updateMany.bind(prisma.deployment);
+    const origProjUpdateMany = prisma.project.updateMany.bind(prisma.project);
+    const origAppendLog = (worker as any).appendSystemLog.bind(worker);
+
+    try {
+      (prisma as any).$executeRaw = async () => 1;
+      (worker as any).appendSystemLog = async () => {};
+      (prisma.project as any).updateMany = async () => ({ count: 1 });
+      const crashedIds: string[] = [];
+      (prisma.deployment as any).updateMany = async (args: any) => {
+        if (args?.where?.id) crashedIds.push(args.where.id);
+        return { count: 1 };
+      };
+
+      const runningDeps = Array.from({ length: 8 }, (_, i) => ({
+        id: `dep-rec-${i}`,
+        projectId: `proj-rec-${i}`,
+        containerId: `c-${i}`,
+        createdAt: new Date(),
+        project: { liveDeploymentId: `dep-rec-${i}`, status: "running" },
+      }));
+
+      (prisma.deployment as any).findMany = async (args: any) => {
+        if (args?.where?.status === "RUNNING") return runningDeps;
+        // Orphan container status lookup: dep-orphan-active is active, dep-orphan-0..5 are STOPPED
+        return [
+          { id: "dep-orphan-active", status: "BUILDING", projectId: "proj-active" },
+          ...Array.from({ length: 6 }, (_, i) => ({
+            id: `dep-orphan-${i}`,
+            status: "STOPPED",
+            projectId: `proj-orphan-${i}`,
+          })),
+        ];
+      };
+
+      let activeInspects = 0;
+      let maxInspectConcurrency = 0;
+      const inspectedContainers: string[] = [];
+      const inspectOverride = async (name: string) => {
+        activeInspects++;
+        maxInspectConcurrency = Math.max(maxInspectConcurrency, activeInspects);
+        // Verify global limiter tracks active count <= 4
+        assert.ok(dockerCleanupLimiter.getActiveCount() <= 4, "Global limiter must never exceed 4");
+        inspectedContainers.push(name);
+        await new Promise((r) => setTimeout(r, 25));
+        activeInspects--;
+        if (name === "cloudforge-app-dep-rec-2") {
+          throw new Error("Simulated inspect error on dep-rec-2");
+        }
+        if (name === "cloudforge-app-dep-rec-5") {
+          return { exists: false, running: false, exitCode: 137, oomKilled: false };
+        }
+        return { exists: true, running: true };
+      };
+
+      // Simulate active build abort for dep-orphan-active
+      (worker as any).activeAborts.set("dep-orphan-active", new AbortController());
+
+      let activeStops = 0;
+      let maxStopConcurrency = 0;
+      const stoppedContainers: string[] = [];
+      const stopOverride = async (name: string) => {
+        activeStops++;
+        maxStopConcurrency = Math.max(maxStopConcurrency, activeStops);
+        assert.ok(dockerCleanupLimiter.getActiveCount() <= 4, "Global limiter must never exceed 4 during stops");
+        stoppedContainers.push(name);
+        await new Promise((r) => setTimeout(r, 25));
+        activeStops--;
+        if (name === "cloudforge-app-dep-orphan-1") {
+          throw new Error("Simulated stop error on dep-orphan-1");
+        }
+      };
+
+      const listContainersOverride = async () => [
+        { containerName: "cloudforge-app-dep-orphan-active", deploymentId: "dep-orphan-active", projectId: "proj-active", state: "running" },
+        ...Array.from({ length: 6 }, (_, i) => ({
+          containerName: `cloudforge-app-dep-orphan-${i}`,
+          deploymentId: `dep-orphan-${i}`,
+          projectId: `proj-orphan-${i}`,
+          state: "exited",
+        })),
+      ];
+
+      const transitioned = await worker.reconcileRunningDeployments(
+        inspectOverride,
+        undefined,
+        listContainersOverride,
+        stopOverride
+      );
+
+      assert.strictEqual(inspectedContainers.length, 8, "All 8 running deployments must be inspected despite 1 failure");
+      assert.ok(maxInspectConcurrency >= 2 && maxInspectConcurrency <= 4, `Expected bounded inspect concurrency 2..4, got ${maxInspectConcurrency}`);
+      assert.strictEqual(transitioned, 1, "Only dep-rec-5 should transition to CRASHED");
+      assert.deepStrictEqual(crashedIds, ["dep-rec-5"]);
+
+      assert.strictEqual(stoppedContainers.includes("cloudforge-app-dep-orphan-active"), false, "Active build container must never be stopped");
+      assert.strictEqual(stoppedContainers.length, 6, "All 6 stopped orphan containers must be attempted despite 1 stop failure");
+      assert.ok(maxStopConcurrency >= 2 && maxStopConcurrency <= 4, `Expected bounded stop concurrency 2..4, got ${maxStopConcurrency}`);
+      console.log(`   ✓ Reconciler bounded concurrency verified (inspect=${maxInspectConcurrency}, stop=${maxStopConcurrency}, limit=4)`);
+    } finally {
+      (worker as any).activeAborts.delete("dep-orphan-active");
+      (prisma as any).$executeRaw = origExecuteRaw;
+      (prisma.deployment as any).findMany = origDepFindMany;
+      (prisma.deployment as any).updateMany = origDepUpdateMany;
+      (prisma.project as any).updateMany = origProjUpdateMany;
+      (worker as any).appendSystemLog = origAppendLog;
+    }
 
     console.log("\n==================================================================");
     console.log("  ALL DEPLOYMENT WORKER CONCURRENCY REGRESSION TESTS PASSED!      ");

@@ -4,7 +4,12 @@ import crypto from "crypto";
 import axios from "axios";
 import prisma from "../../lib/prisma";
 import { verifyTestDatabaseIdentity } from "../../utils/testDbGuard";
-import { getGithubRepositories } from "../github.service";
+import {
+  getGithubRepositories,
+  getGithubBranches,
+  handleCallback,
+  GITHUB_HTTP_TIMEOUT_MS,
+} from "../github.service";
 import { encryptToken } from "../../utils/crypto";
 
 async function runTest() {
@@ -12,6 +17,9 @@ async function runTest() {
 
   const runId = `${Date.now()}-${crypto.randomBytes(4).toString("hex")}`;
   const originalGet = axios.get;
+  const originalPost = axios.post;
+  const originalClientId = process.env.GITHUB_CONNECT_CLIENT_ID;
+  const originalClientSecret = process.env.GITHUB_CONNECT_CLIENT_SECRET;
   let testUser: any;
 
   try {
@@ -174,13 +182,77 @@ async function runTest() {
     assert.strictEqual(cappedRepos.length, 300, "Must return exactly 300 repos for maxPages=3");
     console.log("   ✓ maxPages limit verified: stopped at page 3\n");
 
+    // -------------------------------------------------------------------------
+    // TEST 5: Timeout configuration & timeout error propagation across all 5 requests
+    // -------------------------------------------------------------------------
+    console.log("5. Testing GitHub Axios timeout configuration and error handling...");
+    const observedTimeouts: Array<{ op: string; timeout: unknown }> = [];
+
+    (axios as any).get = async (url: string, config: any) => {
+      observedTimeouts.push({ op: `GET:${url}`, timeout: config?.timeout });
+      if (url.includes("/branches")) {
+        return { data: [{ name: "main", protected: true }] };
+      }
+      if (url === "https://api.github.com/user") {
+        return { data: { id: 999888, login: `callbackuser-${runId}` } };
+      }
+      return { data: [], headers: {} };
+    };
+    (axios as any).post = async (url: string, _body: any, config: any) => {
+      observedTimeouts.push({ op: `POST:${url}`, timeout: config?.timeout });
+      return { data: { access_token: "gho_test_token", scope: "repo" } };
+    };
+
+    await getGithubRepositories(testUser.id, { page: 1 });
+    await getGithubRepositories(testUser.id);
+    await getGithubBranches(testUser.id, "paginationuser", "repo-1");
+
+    const rawState = crypto.randomBytes(16).toString("hex");
+    const stateHash = crypto.createHash("sha256").update(rawState).digest("hex");
+    await prisma.githubOauthState.create({
+      data: {
+        userId: testUser.id,
+        stateHash,
+        expiresAt: new Date(Date.now() + 60_000),
+      },
+    });
+    process.env.GITHUB_CONNECT_CLIENT_ID = "test-client-id";
+    process.env.GITHUB_CONNECT_CLIENT_SECRET = "test-client-secret";
+    await handleCallback("test-code", rawState);
+
+    assert.strictEqual(observedTimeouts.length, 5, "Expected 5 GitHub Axios calls across repo/branch/callback");
+    for (const entry of observedTimeouts) {
+      assert.strictEqual(
+        entry.timeout,
+        GITHUB_HTTP_TIMEOUT_MS,
+        `Missing/incorrect timeout on ${entry.op}`
+      );
+    }
+
+    (axios as any).get = async () => {
+      const err: any = new Error(`timeout of ${GITHUB_HTTP_TIMEOUT_MS}ms exceeded`);
+      err.code = "ECONNABORTED";
+      throw err;
+    };
+    await assert.rejects(
+      () => getGithubBranches(testUser.id, "paginationuser", "repo-1"),
+      (err: any) => err?.code === "ECONNABORTED"
+    );
+    console.log("   ✓ All 5 GitHub Axios requests enforce 10s timeout and propagate timeout errors\n");
+
     console.log("==================================================================");
     console.log("  ALL GITHUB PAGINATION REGRESSION TESTS PASSED SUCCESSFULLY!     ");
     console.log("==================================================================");
   } finally {
     axios.get = originalGet;
+    axios.post = originalPost;
+    if (originalClientId === undefined) delete process.env.GITHUB_CONNECT_CLIENT_ID;
+    else process.env.GITHUB_CONNECT_CLIENT_ID = originalClientId;
+    if (originalClientSecret === undefined) delete process.env.GITHUB_CONNECT_CLIENT_SECRET;
+    else process.env.GITHUB_CONNECT_CLIENT_SECRET = originalClientSecret;
     try {
       if (testUser?.id) {
+        await prisma.githubOauthState.deleteMany({ where: { userId: testUser.id } });
         await prisma.githubAccount.deleteMany({ where: { userId: testUser.id } });
         await prisma.user.deleteMany({ where: { id: testUser.id } });
       }

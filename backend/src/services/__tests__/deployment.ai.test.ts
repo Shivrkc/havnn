@@ -737,8 +737,39 @@ async function runDeploymentAiTests() {
     }
     console.log("  ✓ Test 19 passed: Bounded AI context & targeted citation validation verified on 600 logs\n");
 
+    // --------------------------------------------------------------------------
+    // TEST 20: AI Rate-Limiter TTL Cleanup & Active Window Preservation
+    // --------------------------------------------------------------------------
+    console.log("Running Test 20: AI Rate-Limiter TTL cleanup & active window preservation...");
+    aiRateLimiter.reset();
+    const staleUserA = `stale-a-${timestamp}`;
+    const staleUserB = `stale-b-${timestamp}`;
+    const activeUserC = `active-c-${timestamp}`;
+
+    assert.strictEqual(aiRateLimiter.isAllowed(staleUserA).allowed, true);
+    assert.strictEqual(aiRateLimiter.isAllowed(staleUserB).allowed, true);
+    assert.strictEqual(aiRateLimiter.getTrackedUserCount(), 2);
+
+    // Advance clock past the 60s window and sweep stale entries
+    aiRateLimiter.cleanup(Date.now() + 65_000);
+    assert.strictEqual(aiRateLimiter.getTrackedUserCount(), 0, "Expired rate-limiter entries must be evicted");
+
+    // Active user requests remain enforced across concurrent checks & cleanup
+    const results = await Promise.all(
+      Array.from({ length: 12 }, async (_, idx) => {
+        if (idx === 5) aiRateLimiter.cleanup(Date.now());
+        return aiRateLimiter.isAllowed(activeUserC);
+      })
+    );
+    const allowedCount = results.filter((r) => r.allowed).length;
+    const blockedCount = results.filter((r) => !r.allowed).length;
+    assert.strictEqual(allowedCount, 10, "Active user must still be allowed exactly 10 requests/min");
+    assert.strictEqual(blockedCount, 2, "Requests 11 and 12 must be rate-limited even with concurrent cleanup");
+    assert.strictEqual(aiRateLimiter.getTrackedUserCount(), 1, "Active user must remain tracked during window");
+    console.log("  ✓ Test 20 passed: AI rate-limiter evicts stale entries without affecting active windows\n");
+
     console.log("==================================================================");
-    console.log("  ALL 19 MODULE 7 AI ASSISTANT REGRESSION TESTS PASSED!          ");
+    console.log("  ALL 20 MODULE 7 AI ASSISTANT REGRESSION TESTS PASSED!          ");
     console.log("==================================================================");
   } finally {
     // Teardown test entities

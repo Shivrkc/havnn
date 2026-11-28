@@ -2,7 +2,7 @@ import path from "path";
 import fs from "fs";
 import prisma from "../lib/prisma";
 import { LogStream, Deployment, DeploymentStatus } from "@prisma/client";
-import { prepareDeploymentWorkspace } from "./deployment.service";
+import { prepareDeploymentWorkspace, PreloadedWorkspaceContext } from "./deployment.service";
 import { allocateLogSequence } from "./logSequence.service";
 import {
   executeDockerBuild,
@@ -89,7 +89,7 @@ export async function syncProjectStatus(
 export type PrepareWorkspaceFn = (
   deploymentId: string,
   userId: string,
-  options?: { abortSignal?: AbortSignal }
+  options?: { abortSignal?: AbortSignal; preloadedContext?: PreloadedWorkspaceContext }
 ) => Promise<any>;
 
 /**
@@ -372,12 +372,19 @@ export class DeploymentWorker {
     const projectId = deployment.projectId;
     const createdAt = deployment.createdAt;
 
-    // 1. Resolve project owner
+    // 1. Resolve project owner (narrow select; never fetch User.password)
     const project = await prisma.project.findUnique({
       where: { id: projectId },
-      include: {
+      select: {
+        id: true,
+        status: true,
         user: {
-          include: { githubAccount: true },
+          select: {
+            id: true,
+            githubAccount: {
+              select: { accessToken: true },
+            },
+          },
         },
       },
     });
@@ -460,6 +467,15 @@ export class DeploymentWorker {
         // 4. Phase 1.2: Prepare isolated workspace & clone repository
         buildContext = await this.prepareWorkspaceFn(deploymentId, userId, {
           abortSignal: abortController.signal,
+          preloadedContext: {
+            deployment: {
+              repositoryUrl: deployment.repositoryUrl,
+              branch: deployment.branch,
+              dockerfilePath: deployment.dockerfilePath,
+              status: deployment.status,
+            },
+            githubToken,
+          },
         });
 
         if (abortController.signal.aborted) {
@@ -831,66 +847,71 @@ export class DeploymentWorker {
 
       const inspector = inspectOverride || inspectContainerState;
 
-      for (const dep of runningDeployments) {
-        const containerName = `cloudforge-app-${dep.id}`;
-        let state;
-        try {
-          state = await inspector(containerName);
-        } catch {
-          // Docker daemon temporarily unavailable or inspect timed out; do not make destructive assumptions
-          continue;
-        }
+      await runWithConcurrencyLimit(
+        runningDeployments,
+        DEFAULT_DOCKER_CLEANUP_CONCURRENCY,
+        async (dep) => {
+          const containerName = `cloudforge-app-${dep.id}`;
+          let state;
+          try {
+            state = await inspector(containerName);
+          } catch {
+            // Docker daemon temporarily unavailable or inspect timed out; do not make destructive assumptions
+            return;
+          }
 
-        if (state.exists && state.running) {
-          // Container is alive and healthy; maintain state
-          continue;
-        }
+          if (state.exists && state.running) {
+            // Container is alive and healthy; maintain state
+            return;
+          }
 
-        // Check if inspect timed out or daemon is unavailable before concluding dead
-        if (!state.exists && (state.error?.includes("timed out") || state.error?.includes("unavailable"))) {
-          continue;
-        }
+          // Check if inspect timed out or daemon is unavailable before concluding dead
+          if (!state.exists && (state.error?.includes("timed out") || state.error?.includes("unavailable"))) {
+            return;
+          }
 
-        // Container is confirmed dead, exited, OOM killed, or missing
-        const isOom = Boolean(state.oomKilled);
-        const exitCode = state.exitCode ?? (state.exists ? 1 : 137);
-        const crashReason = isOom
-          ? "Container terminated by host Out-Of-Memory (OOM) killer."
-          : state.exists
-          ? `Container process unexpectedly exited with exit code ${exitCode}.`
-          : "Container instance disappeared or was stopped outside HAVN.";
+          // Container is confirmed dead, exited, OOM killed, or missing
+          const isOom = Boolean(state.oomKilled);
+          const exitCode = state.exitCode ?? (state.exists ? 1 : 137);
+          const crashReason = isOom
+            ? "Container terminated by host Out-Of-Memory (OOM) killer."
+            : state.exists
+            ? `Container process unexpectedly exited with exit code ${exitCode}.`
+            : "Container instance disappeared or was stopped outside HAVN.";
 
-        // Conditional atomic update: only update if still marked RUNNING
-        const updated = await prisma.deployment.updateMany({
-          where: {
-            id: dep.id,
-            status: "RUNNING",
-          },
-          data: {
-            status: "CRASHED",
-            completedAt: new Date(),
-            exitCode,
-            errorMessage: crashReason,
-          },
-        });
-
-        if (updated.count > 0) {
-          transitionedCount += updated.count;
-          await this.appendSystemLog(dep.id, `[SYSTEM_CRASH] ${crashReason}`);
-
-          // Synchronize Project state conditionally: only if this was the canonical live deployment at the moment of update
-          await prisma.project.updateMany({
+          // Conditional atomic update: only update if still marked RUNNING
+          const updated = await prisma.deployment.updateMany({
             where: {
-              id: dep.projectId,
-              liveDeploymentId: dep.id,
+              id: dep.id,
+              status: "RUNNING",
             },
             data: {
-              status: "crashed",
-              liveDeploymentId: null,
+              status: "CRASHED",
+              completedAt: new Date(),
+              exitCode,
+              errorMessage: crashReason,
             },
           });
-        }
-      }
+
+          if (updated.count > 0) {
+            transitionedCount += updated.count;
+            await this.appendSystemLog(dep.id, `[SYSTEM_CRASH] ${crashReason}`);
+
+            // Synchronize Project state conditionally: only if this was the canonical live deployment at the moment of update
+            await prisma.project.updateMany({
+              where: {
+                id: dep.projectId,
+                liveDeploymentId: dep.id,
+              },
+              data: {
+                status: "crashed",
+                liveDeploymentId: null,
+              },
+            });
+          }
+        },
+        dockerCleanupLimiter
+      );
 
       // Clean up local Docker containers whose DB records were deleted or transitioned to terminal states
       // (e.g., stopped, cancelled, or deleted via the remote Render API while this worker was running).
@@ -917,22 +938,28 @@ export class DeploymentWorker {
           });
           const statusMap = new Map(dbRecords.map((record) => [record.id, record]));
 
-          for (const container of candidateContainers) {
+          const containersToStop = candidateContainers.filter((container) => {
             const record = statusMap.get(container.deploymentId);
             if (targetOptions?.projectId && record && record.projectId !== targetOptions.projectId) {
-              continue;
+              return false;
             }
             const dbStatus = record?.status;
-            const shouldRemove =
+            return (
               !dbStatus ||
               dbStatus === "STOPPED" ||
               dbStatus === "CANCELLED" ||
               dbStatus === "FAILED" ||
-              dbStatus === "CRASHED";
+              dbStatus === "CRASHED"
+            );
+          });
 
-            if (shouldRemove) {
-              await stopContainer(container.containerName).catch(() => {});
-            }
+          if (containersToStop.length > 0) {
+            await runWithConcurrencyLimit(
+              containersToStop,
+              DEFAULT_DOCKER_CLEANUP_CONCURRENCY,
+              (container) => stopContainer(container.containerName).catch(() => {}),
+              dockerCleanupLimiter
+            );
           }
         }
       }

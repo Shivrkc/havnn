@@ -3,7 +3,7 @@ import assert from "assert";
 import crypto from "crypto";
 import prisma from "../../lib/prisma";
 import { verifyTestDatabaseIdentity } from "../../utils/testDbGuard";
-import { register, login, forgotPassword, normalizeEmail } from "../auth.service";
+import { register, login, forgotPassword, changePassword, normalizeEmail } from "../auth.service";
 import { AUTH_MESSAGES } from "../../constants/messages";
 
 async function runTest() {
@@ -163,6 +163,47 @@ async function runTest() {
       "Password reset token must be created for user looked up with mixed-case/whitespace email"
     );
     console.log("   ✓ forgotPassword generated reset token for user via normalized lookup");
+
+    // 9. Test changePassword validation, identical-password check, and bcrypt 72-byte behavior
+    console.log("9. Testing changePassword edge cases and bcrypt 72-byte safety...");
+    await assert.rejects(
+      () => changePassword(createdUserId!, "WrongPassword!", "short"),
+      /Incorrect current password/,
+      "Wrong current password must take precedence over short newPassword"
+    );
+
+    await assert.rejects(
+      () => changePassword(createdUserId!, password, "short"),
+      /at least 8 characters/
+    );
+
+    await assert.rejects(
+      () => changePassword(createdUserId!, password, "a".repeat(129)),
+      /must not exceed 128 characters/
+    );
+
+    await assert.rejects(
+      () => changePassword(createdUserId!, password, password),
+      /cannot be the same as your current password/
+    );
+
+    const longPrefix = "A".repeat(72);
+    const longPasswordA = `${longPrefix}-first-suffix`;
+    const longPasswordB = `${longPrefix}-second-suffix`;
+    const changedToLong = await changePassword(createdUserId!, password, longPasswordA);
+    assert.strictEqual(changedToLong.success, true);
+
+    // Bcrypt-equivalent >72-byte input must still be rejected as same password
+    await assert.rejects(
+      () => changePassword(createdUserId!, longPasswordA, longPasswordB),
+      /cannot be the same as your current password/
+    );
+
+    const changedToFinal = await changePassword(createdUserId!, longPasswordA, "FinalValidPass99!");
+    assert.strictEqual(changedToFinal.success, true);
+    const loginFinal = await login({ email: expectedNormalizedEmail, password: "FinalValidPass99!" });
+    assert.strictEqual(loginFinal.success, true);
+    console.log("   ✓ changePassword edge cases and bcrypt 72-byte protection verified");
 
     console.log("\n==================================================================");
     console.log("  ALL AUTH EMAIL NORMALIZATION TESTS PASSED SUCCESSFULLY!         ");

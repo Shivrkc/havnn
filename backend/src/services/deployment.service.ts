@@ -30,43 +30,69 @@ import {
  *  10. Return BuildContext for Phase 1.3
  *  11. On failure: status -> FAILED, sanitized error, workspace purged
  */
+export interface PreloadedWorkspaceContext {
+  deployment: {
+    repositoryUrl: string;
+    branch: string;
+    dockerfilePath: string | null;
+    status: string;
+  };
+  githubToken?: string;
+}
+
 export async function prepareDeploymentWorkspace(
   deploymentId: string,
   authenticatedUserId: string,
-  options?: { abortSignal?: AbortSignal }
+  options?: { abortSignal?: AbortSignal; preloadedContext?: PreloadedWorkspaceContext }
 ): Promise<BuildContext> {
-  // 1. Ownership & permission check
-  const deployment = await prisma.deployment.findFirst({
-    where: {
-      id: deploymentId,
-      project: {
-        userId: authenticatedUserId,
+  let deployment = options?.preloadedContext?.deployment;
+  let githubToken = options?.preloadedContext?.githubToken;
+
+  if (!deployment) {
+    // 1. Ownership & permission check (narrow projection, never fetching User.password)
+    const dbDeployment = await prisma.deployment.findFirst({
+      where: {
+        id: deploymentId,
+        project: {
+          userId: authenticatedUserId,
+        },
       },
-    },
-    include: {
-      project: {
-        include: {
-          user: {
-            include: {
-              githubAccount: true,
+      select: {
+        repositoryUrl: true,
+        branch: true,
+        dockerfilePath: true,
+        status: true,
+        project: {
+          select: {
+            user: {
+              select: {
+                githubAccount: {
+                  select: {
+                    accessToken: true,
+                  },
+                },
+              },
             },
           },
         },
       },
-    },
-  });
+    });
 
-  if (!deployment) {
-    throw new Error("Deployment not found or access denied.");
-  }
+    if (!dbDeployment) {
+      throw new Error("Deployment not found or access denied.");
+    }
 
-  const githubAccount = deployment.project.user.githubAccount;
-  if (!githubAccount || !githubAccount.accessToken) {
+    const encryptedToken = dbDeployment.project.user.githubAccount?.accessToken;
+    if (!encryptedToken) {
+      throw new Error("GitHub account is not connected. Connect GitHub to build projects.");
+    }
+
+    // 2. Resolve & decrypt GitHub token into ephemeral memory
+    githubToken = decryptToken(encryptedToken);
+    deployment = dbDeployment;
+  } else if (!githubToken) {
     throw new Error("GitHub account is not connected. Connect GitHub to build projects.");
   }
-
-  // 2. Resolve & decrypt GitHub token into ephemeral memory
-  const githubToken = decryptToken(githubAccount.accessToken);
 
   // 3. Validate repository URL & branch
   const { canonicalUrl } = validateRepositoryUrl(deployment.repositoryUrl);
@@ -76,36 +102,38 @@ export async function prepareDeploymentWorkspace(
     throw new Error("Deployment cancelled by user.");
   }
 
-  // 4. Atomic status transition / verification (before creating workspace on disk)
-  const claimed = await prisma.deployment.updateMany({
-    where: {
-      id: deploymentId,
-      status: "QUEUED",
-    },
-    data: {
-      status: "INITIALIZING",
-      startedAt: new Date(),
-      errorMessage: null,
-    },
-  });
-
-  if (claimed.count === 0) {
-    // Deployment was not QUEUED; check if it was already claimed by DeploymentWorker or cancelled/terminal
-    const current = await prisma.deployment.findUnique({
-      where: { id: deploymentId },
-      select: { status: true },
+  // 4. Atomic status transition / verification (skip redundant QUEUED transition when already claimed by worker)
+  if (!options?.preloadedContext || deployment.status !== "INITIALIZING") {
+    const claimed = await prisma.deployment.updateMany({
+      where: {
+        id: deploymentId,
+        status: "QUEUED",
+      },
+      data: {
+        status: "INITIALIZING",
+        startedAt: new Date(),
+        errorMessage: null,
+      },
     });
 
-    if (!current) {
-      throw new Error("Deployment not found or access denied.");
-    }
+    if (claimed.count === 0) {
+      // Deployment was not QUEUED; check if it was already claimed by DeploymentWorker or cancelled/terminal
+      const current = await prisma.deployment.findUnique({
+        where: { id: deploymentId },
+        select: { status: true },
+      });
 
-    if (current.status === "CANCELLED" || options?.abortSignal?.aborted) {
-      throw new Error("Deployment cancelled by user.");
-    }
+      if (!current) {
+        throw new Error("Deployment not found or access denied.");
+      }
 
-    if (current.status !== "INITIALIZING") {
-      throw new Error(`Deployment cannot be prepared: current status is ${current.status}.`);
+      if (current.status === "CANCELLED" || options?.abortSignal?.aborted) {
+        throw new Error("Deployment cancelled by user.");
+      }
+
+      if (current.status !== "INITIALIZING") {
+        throw new Error(`Deployment cannot be prepared: current status is ${current.status}.`);
+      }
     }
   }
 

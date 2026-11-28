@@ -3,6 +3,8 @@ import axios from "axios";
 import prisma from "../lib/prisma";
 import { encryptToken,  decryptToken } from "../utils/crypto";
 
+export const GITHUB_HTTP_TIMEOUT_MS = 10_000;
+
 export const getGithubConnectRedirectUri = (): string => {
   return (
     process.env.GITHUB_CONNECT_CALLBACK_URL?.trim() ||
@@ -122,6 +124,7 @@ export const handleCallback = async (code: string, state: string): Promise<void>
       headers: {
         Accept: "application/json",
       },
+      timeout: GITHUB_HTTP_TIMEOUT_MS,
     }
   );
 
@@ -137,6 +140,7 @@ export const handleCallback = async (code: string, state: string): Promise<void>
       Authorization: `Bearer ${access_token}`,
       "User-Agent": "HAVN-App",
     },
+    timeout: GITHUB_HTTP_TIMEOUT_MS,
   });
 
   const { id: githubUserIdNum, login: githubUsername } = userResponse.data;
@@ -257,6 +261,7 @@ export const getGithubRepositories = async (
         per_page: perPage,
         page: options.page,
       },
+      timeout: GITHUB_HTTP_TIMEOUT_MS,
     });
 
     return response.data.map(mapRepo);
@@ -282,6 +287,7 @@ export const getGithubRepositories = async (
         per_page: perPage,
         page: currentPage,
       },
+      timeout: GITHUB_HTTP_TIMEOUT_MS,
     });
 
     const repos = response.data;
@@ -333,6 +339,7 @@ export const getGithubBranches = async (
       params: {
         per_page: 100,
       },
+      timeout: GITHUB_HTTP_TIMEOUT_MS,
     }
   );
 

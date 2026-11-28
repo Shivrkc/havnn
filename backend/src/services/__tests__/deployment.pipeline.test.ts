@@ -6,6 +6,7 @@ import fs from "fs";
 import prisma from "../../lib/prisma";
 import { verifyTestDatabaseIdentity } from "../../utils/testDbGuard";
 import { DeploymentWorker, deploymentWorker, syncProjectStatus } from "../deployment.worker";
+import { prepareDeploymentWorkspace } from "../deployment.service";
 import { encryptToken } from "../../utils/crypto";
 import { SCRATCH_ROOT_DIR } from "../../constants/build.constants";
 import { LogStream } from "@prisma/client";
@@ -990,6 +991,89 @@ async function runTests() {
         if (createdTest14Ids.length > 0) {
           await prisma.deployment.deleteMany({ where: { id: { in: createdTest14Ids } } }).catch(() => {});
         }
+      }
+    }
+
+    // ----------------------------------------------------------------
+    // TEST 15: PIPELINE QUERY ELIMINATION & NARROW PROJECTION
+    // ----------------------------------------------------------------
+    console.log("[TEST 15/15] Worker Preloaded Workspace Context & Narrow Select Verification");
+    {
+      const test15Dep = await prisma.deployment.create({
+        data: {
+          projectId: projectA.id,
+          status: "INITIALIZING",
+          repositoryName: projectA.repositoryName,
+          repositoryUrl: projectA.repositoryUrl,
+          branch: projectA.branch,
+        },
+      });
+
+      const origFindFirst = prisma.deployment.findFirst.bind(prisma.deployment);
+      const origUpdateMany = prisma.deployment.updateMany.bind(prisma.deployment);
+      const origFindUnique = prisma.deployment.findUnique.bind(prisma.deployment);
+
+      let findFirstCalls = 0;
+      let updateManyCalls = 0;
+      let findUniqueCalls = 0;
+      let directSelectHadPassword = false;
+
+      try {
+        (prisma.deployment as any).findFirst = async (args: any) => {
+          findFirstCalls++;
+          if (args?.select?.project?.select?.user?.select?.password) {
+            directSelectHadPassword = true;
+          }
+          return origFindFirst(args);
+        };
+        (prisma.deployment as any).updateMany = async (args: any) => {
+          updateManyCalls++;
+          return origUpdateMany(args);
+        };
+        (prisma.deployment as any).findUnique = async (args: any) => {
+          findUniqueCalls++;
+          return origFindUnique(args);
+        };
+
+        // 1. Worker preloaded context skips findFirst, QUEUED->INITIALIZING updateMany, and fallback findUnique
+        const abortedController = new AbortController();
+        abortedController.abort();
+        await assert.rejects(
+          () =>
+            prepareDeploymentWorkspace(test15Dep.id, userA.id, {
+              abortSignal: abortedController.signal,
+              preloadedContext: {
+                deployment: {
+                  repositoryUrl: projectA.repositoryUrl,
+                  branch: projectA.branch,
+                  dockerfilePath: null,
+                  status: "INITIALIZING",
+                },
+                githubToken: fakeToken,
+              },
+            }),
+          /cancelled by user/
+        );
+        assert.strictEqual(findFirstCalls, 0, "Preloaded worker context must skip duplicate deployment.findFirst");
+        assert.strictEqual(updateManyCalls, 0, "Preloaded worker context must skip QUEUED updateMany");
+        assert.strictEqual(findUniqueCalls, 0, "Preloaded worker context must skip fallback findUnique");
+
+        // 2. Direct caller without preloadedContext still works and uses narrow select (no password)
+        await assert.rejects(
+          () =>
+            prepareDeploymentWorkspace(test15Dep.id, userA.id, {
+              abortSignal: abortedController.signal,
+            }),
+          /cancelled by user/
+        );
+        assert.strictEqual(findFirstCalls, 1, "Direct caller must query deployment once");
+        assert.strictEqual(directSelectHadPassword, false, "Direct caller must not select User.password");
+        console.log("   ✓ Worker preloaded context skipped redundant DB queries; direct caller narrow select verified\n");
+      } finally {
+        (prisma.deployment as any).findFirst = origFindFirst;
+        (prisma.deployment as any).updateMany = origUpdateMany;
+        (prisma.deployment as any).findUnique = origFindUnique;
+        await prisma.deployment.deleteMany({ where: { id: test15Dep.id } }).catch(() => {});
       }
     }
   } finally {
