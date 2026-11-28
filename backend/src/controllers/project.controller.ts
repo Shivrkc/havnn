@@ -9,7 +9,7 @@ export const createProject = async (req: AuthRequest, res: Response) => {
       return res.status(401).json({ success: false, message: "Unauthorized" });
     }
 
-    const { name, description, repositoryName, repositoryUrl, branch, status } = req.body;
+    const { name, description, repositoryName, repositoryUrl, branch } = req.body;
 
     if (!name || typeof name !== "string" || !name.trim()) {
       return res.status(400).json({ success: false, message: "Project name is required" });
@@ -21,7 +21,6 @@ export const createProject = async (req: AuthRequest, res: Response) => {
       repositoryName,
       repositoryUrl,
       branch,
-      status,
     });
 
     return res.status(201).json({
@@ -85,7 +84,7 @@ export const updateProject = async (req: AuthRequest, res: Response) => {
       ? req.params.id[0]
       : req.params.id;
 
-    const { name, description, repositoryName, repositoryUrl, branch, status } = req.body;
+    const { name, description, repositoryName, repositoryUrl, branch } = req.body;
 
     if (name !== undefined && (typeof name !== "string" || !name.trim())) {
       return res.status(400).json({ success: false, message: "Project name is required" });
@@ -97,7 +96,6 @@ export const updateProject = async (req: AuthRequest, res: Response) => {
       repositoryName,
       repositoryUrl,
       branch,
-      status,
     });
 
     if (!project) {

@@ -237,21 +237,54 @@ async function runTest() {
     console.log("   ✓ Reset password rate limiting blocked brute-force attempts with 429");
 
     // 4. Test PUT /api/auth/change-password Rate Limiting
+    // 4. Testing rate limiting for /api/auth/change-password (limit = 5)...
     console.log("\n4. Testing rate limiting for /api/auth/change-password (limit = 5)...");
     rateLimiterStore.reset();
     const changePasswordIp = "203.0.113.70";
 
-    // For change-password without auth token, authenticate middleware returns 401
-    // Let's verify rate limiter triggers when requests are authenticated
-    // Generate a valid JWT token payload for testing
-    const jwt = await import("../../utils/jwt");
-    const mockToken = jwt.generateToken({
-      id: `test-user-rate-limit-${runId}`,
-      email: `rl-user-${runId}@example.com`,
+    const rlUser = await prisma.user.create({
+      data: {
+        name: "RateLimit Test User",
+        email: `rl-user-${runId}@example.com`,
+        password: "$2b$10$fakeHashedPasswordForRateLimitTestOnly1234567890",
+        provider: "credentials",
+        emailVerified: true,
+      },
     });
 
-    for (let i = 1; i <= 5; i++) {
-      const res = await makeRequest(
+    try {
+      const jwt = await import("../../utils/jwt");
+      const mockToken = jwt.generateToken({
+        id: rlUser.id,
+        email: rlUser.email,
+        tokenVersion: rlUser.tokenVersion,
+      });
+
+      for (let i = 1; i <= 5; i++) {
+        const res = await makeRequest(
+          {
+            hostname: "127.0.0.1",
+            port,
+            path: "/api/auth/change-password",
+            method: "PUT",
+            headers: {
+              "Content-Type": "application/json",
+              "Authorization": `Bearer ${mockToken}`,
+              "X-Forwarded-For": changePasswordIp,
+            },
+          },
+          { currentPassword: "wrong", newPassword: "NewPassword123!" }
+        );
+
+        assert.strictEqual(
+          res.statusCode,
+          400,
+          `Attempt ${i} should reach controller (400 for wrong current password)`
+        );
+      }
+
+      // 6th attempt should return 429
+      const resBlockedChange = await makeRequest(
         {
           hostname: "127.0.0.1",
           port,
@@ -266,41 +299,20 @@ async function runTest() {
         { currentPassword: "wrong", newPassword: "NewPassword123!" }
       );
 
-      // User not in DB -> controller returns 400 "User not found."
       assert.strictEqual(
-        res.statusCode,
-        400,
-        `Attempt ${i} should reach controller (400 for user not in DB)`
+        resBlockedChange.statusCode,
+        429,
+        "6th change-password request must return 429"
       );
+      assert.match(
+        resBlockedChange.body.message,
+        /Too many password change attempts/,
+        "Must return change password rate limit message"
+      );
+      console.log("   ✓ Change password rate limiting blocked excess attempts with 429");
+    } finally {
+      await prisma.user.deleteMany({ where: { id: rlUser.id } }).catch(() => {});
     }
-
-    // 6th attempt should return 429
-    const resBlockedChange = await makeRequest(
-      {
-        hostname: "127.0.0.1",
-        port,
-        path: "/api/auth/change-password",
-        method: "PUT",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": `Bearer ${mockToken}`,
-          "X-Forwarded-For": changePasswordIp,
-        },
-      },
-      { currentPassword: "wrong", newPassword: "NewPassword123!" }
-    );
-
-    assert.strictEqual(
-      resBlockedChange.statusCode,
-      429,
-      "6th change-password request must return 429"
-    );
-    assert.match(
-      resBlockedChange.body.message,
-      /Too many password change attempts/,
-      "Must return change password rate limit message"
-    );
-    console.log("   ✓ Change password rate limiting blocked excess attempts with 429");
 
     console.log("\n==================================================================");
     console.log("  ALL PASSWORD ENDPOINT RATE LIMITING TESTS PASSED!               ");

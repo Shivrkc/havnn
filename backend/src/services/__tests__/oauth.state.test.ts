@@ -11,7 +11,12 @@ import {
   clearOAuthStateStore,
   clearOAuthExchangeStore,
   resetOAuthCleanupThrottle,
+  loginWithGoogle,
+  loginWithGithub,
+  resetPassword,
 } from "../auth.service";
+import { authenticate } from "../../middleware/auth.middleware";
+import axios from "axios";
 import {
   googleCallback,
   githubLoginCallback,
@@ -153,9 +158,8 @@ async function runTest() {
     assert.strictEqual(mockResStatus, 200);
     assert.strictEqual(mockResJson?.success, true);
     assert.strictEqual(mockResJson?.token, mockToken);
-    assert.strictEqual(mockResCookies["token"]?.val, mockToken);
-    assert.strictEqual(mockResCookies["token"]?.opts?.httpOnly, true);
-    console.log("   ✓ exchangeOAuthCode controller validates code, sets HttpOnly cookie, and returns session");
+    assert.strictEqual(mockResCookies["token"], undefined, "Bearer-only contract must not set unused token cookie");
+    console.log("   ✓ exchangeOAuthCode controller validates code and returns Bearer token without setting cookie");
 
     // --------------------------------------------------------------------------
     // 4. Controller Callback Tests: CSRF State & Query Param Protection
@@ -198,9 +202,9 @@ async function runTest() {
     assert.strictEqual(resolveExpiresIn(undefined), "1d");
 
     const jwtEmail = `oauth-jwt-${runId}@example.com`;
-    const tokenDefault = generateToken({ id: `u1-${runId}`, email: jwtEmail }, resolveExpiresIn(undefined));
-    const tokenFalse = generateToken({ id: `u1-${runId}`, email: jwtEmail }, resolveExpiresIn(false));
-    const tokenTrue = generateToken({ id: `u1-${runId}`, email: jwtEmail }, resolveExpiresIn(true));
+    const tokenDefault = generateToken({ id: `u1-${runId}`, email: jwtEmail, tokenVersion: 0 }, resolveExpiresIn(undefined));
+    const tokenFalse = generateToken({ id: `u1-${runId}`, email: jwtEmail, tokenVersion: 0 }, resolveExpiresIn(false));
+    const tokenTrue = generateToken({ id: `u1-${runId}`, email: jwtEmail, tokenVersion: 0 }, resolveExpiresIn(true));
 
     const decodedDefault = jwt.decode(tokenDefault) as any;
     const decodedFalse = jwt.decode(tokenFalse) as any;
@@ -280,6 +284,116 @@ async function runTest() {
     });
     assert.strictEqual(await consumeOAuthExchangeCode(expiredRawCode), null, "Expired OAuthExchange must be rejected");
     console.log("   ✓ OAuth cleanup throttled (1 prune per window), errors isolated, and expired tokens rejected");
+
+    // --------------------------------------------------------------------------
+    // 7. Integration Tests: Google & GitHub OAuth -> Exchange -> Bearer Auth & Password Reset Invalidation
+    // --------------------------------------------------------------------------
+    console.log("10. Testing Google & GitHub OAuth end-to-end Bearer contract & tokenVersion invalidation...");
+    const origAxiosPost = axios.post;
+    const origAxiosGet = axios.get;
+    const savedOAuthEnv = {
+      GOOGLE_CLIENT_ID: process.env.GOOGLE_CLIENT_ID,
+      GOOGLE_CLIENT_SECRET: process.env.GOOGLE_CLIENT_SECRET,
+      GITHUB_CLIENT_ID: process.env.GITHUB_CLIENT_ID,
+      GITHUB_CLIENT_SECRET: process.env.GITHUB_CLIENT_SECRET,
+    };
+    const createdOAuthUserIds: string[] = [];
+
+    const callAuthMiddleware = async (headers: Record<string, string>) => {
+      let status = 200;
+      let nextCalled = false;
+      const req: any = { headers };
+      const res: any = {
+        status(code: number) {
+          status = code;
+          return res;
+        },
+        json() {
+          return res;
+        },
+      };
+      await authenticate(req, res, () => {
+        nextCalled = true;
+      });
+      return { status, nextCalled, user: req.user };
+    };
+
+    try {
+      process.env.GOOGLE_CLIENT_ID = "test-google-id";
+      process.env.GOOGLE_CLIENT_SECRET = "test-google-secret";
+      process.env.GITHUB_CLIENT_ID = "test-github-id";
+      process.env.GITHUB_CLIENT_SECRET = "test-github-secret";
+
+      const googleEmail = `oauth-e2e-google-${runId}@example.com`;
+      const githubEmail = `oauth-e2e-github-${runId}@example.com`;
+
+      (axios as any).post = async (url: string) => {
+        if (url.includes("oauth2.googleapis.com")) return { data: { access_token: "g-access" } };
+        if (url.includes("github.com/login/oauth")) return { data: { access_token: "gh-access", scope: "user:email" } };
+        throw new Error(`Unexpected POST ${url}`);
+      };
+      (axios as any).get = async (url: string) => {
+        if (url.includes("googleapis.com/oauth2")) {
+          return { data: { sub: `g-${runId}`, email: googleEmail, name: "Google E2E", email_verified: true } };
+        }
+        if (url === "https://api.github.com/user") {
+          return { data: { id: Number(String(Date.now()).slice(-7)), login: `gh-e2e-${runId}`, name: "GitHub E2E" } };
+        }
+        if (url === "https://api.github.com/user/emails") {
+          return { data: [{ email: githubEmail, primary: true, verified: true }] };
+        }
+        throw new Error(`Unexpected GET ${url}`);
+      };
+
+      // Google OAuth -> exchange -> Bearer auth
+      const gResult = await loginWithGoogle("google-code");
+      createdOAuthUserIds.push(gResult.user.id);
+      const gExCode = await createOAuthExchangeCode(gResult.token, gResult.user);
+      createdExchangeCodes.push(gExCode);
+      await exchangeOAuthCode({ body: { code: gExCode } } as any, createMockRes());
+      assert.strictEqual(mockResCookies["token"], undefined);
+      const gAuthOk = await callAuthMiddleware({ authorization: `Bearer ${mockResJson.token}` });
+      assert.strictEqual(gAuthOk.nextCalled, true, "Google OAuth Bearer token must authenticate");
+
+      // GitHub OAuth -> exchange -> Bearer auth
+      const ghResult = await loginWithGithub("github-code");
+      createdOAuthUserIds.push(ghResult.user.id);
+      const ghExCode = await createOAuthExchangeCode(ghResult.token, ghResult.user);
+      createdExchangeCodes.push(ghExCode);
+      await exchangeOAuthCode({ body: { code: ghExCode } } as any, createMockRes());
+      assert.strictEqual(mockResCookies["token"], undefined);
+      const ghAuthOk = await callAuthMiddleware({ authorization: `Bearer ${mockResJson.token}` });
+      assert.strictEqual(ghAuthOk.nextCalled, true, "GitHub OAuth Bearer token must authenticate");
+
+      // Cookie-only / missing / invalid Bearer token rejected
+      assert.strictEqual((await callAuthMiddleware({ cookie: `token=${mockResJson.token}` })).status, 401);
+      assert.strictEqual((await callAuthMiddleware({ authorization: "Bearer invalid.jwt.token" })).status, 401);
+
+      // Password reset invalidates OAuth-issued token via tokenVersion
+      const rawReset = crypto.randomBytes(32).toString("hex");
+      await prisma.passwordResetToken.create({
+        data: {
+          userId: gResult.user.id,
+          tokenHash: crypto.createHash("sha256").update(rawReset).digest("hex"),
+          expiresAt: new Date(Date.now() + 60_000),
+        },
+      });
+      await resetPassword(rawReset, "NewOAuthPass123!");
+      assert.strictEqual((await callAuthMiddleware({ authorization: `Bearer ${gResult.token}` })).status, 401);
+      console.log("   ✓ Google & GitHub OAuth Bearer contract and password-reset invalidation verified");
+    } finally {
+      axios.post = origAxiosPost;
+      axios.get = origAxiosGet;
+      for (const [k, v] of Object.entries(savedOAuthEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      if (createdOAuthUserIds.length > 0) {
+        await prisma.passwordResetToken.deleteMany({ where: { userId: { in: createdOAuthUserIds } } }).catch(() => {});
+        await prisma.githubAccount.deleteMany({ where: { userId: { in: createdOAuthUserIds } } }).catch(() => {});
+        await prisma.user.deleteMany({ where: { id: { in: createdOAuthUserIds } } }).catch(() => {});
+      }
+    }
 
     console.log("\nAll OAuth State CSRF & One-Time Exchange Code & Session Expiry tests passed successfully!");
   } finally {

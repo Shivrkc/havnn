@@ -453,11 +453,104 @@ async function runPhase32Tests() {
     // ----------------------------------------------------------------
     // TEST 11: EXPOSED PORT EXTRACTION & SAFE FALLBACK
     // ----------------------------------------------------------------
-    console.log("[TEST 11/11] Safe Port Metadata Extraction");
+    console.log("[TEST 11/12] Safe Port Metadata Extraction");
     {
       const defaultPort = await inspectImageExposedPort("non-existent-img:9999", 200);
       assert.strictEqual(defaultPort, DEFAULT_INTERNAL_PORT, "Must fallback to 3000");
       console.log("   ✓ Port metadata safely defaults to 3000\n");
+    }
+
+    // ----------------------------------------------------------------
+    // TEST 12: F-07 ATOMIC STOP CONCURRENCY (STOP VS STOP, CRASH, PROMOTION, RESTART)
+    // ----------------------------------------------------------------
+    console.log("[TEST 12/12] F-07 Atomic Stop Concurrency & Newer Live Deployment Protection");
+    {
+      const callStop = async (depId: string) => {
+        let status = 0;
+        let body: any = null;
+        const res: any = {
+          status(code: number) {
+            status = code;
+            return res;
+          },
+          json(payload: any) {
+            body = payload;
+            return res;
+          },
+        };
+        await stopDeploymentHandler(
+          { user: { id: testUser.id, email: testUser.email }, params: { deploymentId: depId } } as any,
+          res
+        );
+        return { status, body };
+      };
+
+      // 12a. Two simultaneous stop requests -> one 200, one 409; newer liveDeploymentId untouched
+      const newerLiveDep = await prisma.deployment.create({
+        data: {
+          projectId: testProject.id,
+          status: "RUNNING",
+          repositoryName: "test/repo",
+          repositoryUrl: "https://github.com/test/repo",
+          branch: "main",
+        },
+      });
+      const olderDep = await prisma.deployment.create({
+        data: {
+          projectId: testProject.id,
+          status: "RUNNING",
+          repositoryName: "test/repo",
+          repositoryUrl: "https://github.com/test/repo",
+          branch: "main",
+        },
+      });
+      await prisma.project.update({
+        where: { id: testProject.id },
+        data: { status: "running", liveDeploymentId: newerLiveDep.id },
+      });
+
+      const [stopA, stopB] = await Promise.all([callStop(olderDep.id), callStop(olderDep.id)]);
+      const statuses = [stopA.status, stopB.status].sort();
+      assert.deepStrictEqual(statuses, [200, 409], `Expected [200, 409] on concurrent stop, got ${JSON.stringify(statuses)}`);
+
+      const projAfterOlderStop = await prisma.project.findUnique({ where: { id: testProject.id } });
+      assert.strictEqual(projAfterOlderStop?.liveDeploymentId, newerLiveDep.id, "Stopping older deployment must NEVER clear newer liveDeploymentId");
+
+      // 12b. Stop vs crash (already CRASHED -> 400) and stop vs restart (QUEUED -> 400)
+      const crashedDep = await prisma.deployment.create({
+        data: {
+          projectId: testProject.id,
+          status: "CRASHED",
+          repositoryName: "test/repo",
+          repositoryUrl: "https://github.com/test/repo",
+          branch: "main",
+        },
+      });
+      const stopCrashed = await callStop(crashedDep.id);
+      assert.strictEqual(stopCrashed.status, 400, "Stopping CRASHED deployment must fail with 400");
+      assert.strictEqual((await prisma.deployment.findUnique({ where: { id: crashedDep.id } }))?.status, "CRASHED");
+
+      // 12c. Stop vs restart race on STOPPED deployment -> stop gets 409/400, restart succeeds 202
+      let restartStatus = 0;
+      const restartRes: any = {
+        status(code: number) {
+          restartStatus = code;
+          return restartRes;
+        },
+        json() {
+          return restartRes;
+        },
+      };
+      const [stopOnStopped] = await Promise.all([
+        callStop(olderDep.id),
+        restartDeploymentHandler(
+          { user: { id: testUser.id, email: testUser.email }, params: { deploymentId: olderDep.id } } as any,
+          restartRes
+        ),
+      ]);
+      assert.ok([400, 409].includes(stopOnStopped.status), `Stop on stopped/restarting dep must return 400/409, got ${stopOnStopped.status}`);
+      assert.strictEqual(restartStatus, 202);
+      console.log("   ✓ Atomic stop concurrency (stop vs stop, crash, restart, newer live protection) verified\n");
     }
 
     console.log("==================================================================");

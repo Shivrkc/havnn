@@ -1,6 +1,7 @@
 import "../../utils/setupTestEnv";
 import assert from "assert";
-import { updateProject } from "../project.controller";
+import { createProject, updateProject } from "../project.controller";
+import { validateCreateProject, validateUpdateProject } from "../../middleware/validation.middleware";
 
 async function runTest() {
   console.log("Starting Project Update Validation Regression Test...\n");
@@ -134,6 +135,59 @@ async function runTest() {
     assert.strictEqual(resJson?.success, true);
     assert.strictEqual(capturedUpdateData.name, "My Updated Project");
     console.log("   ✓ Valid project name is properly trimmed and accepted");
+
+    // 6. Test Project.status mass assignment prevention (validation + controller)
+    console.log("6. Testing Project.status mass-assignment prevention...");
+    let nextCalled = false;
+    const createReq: any = {
+      user: { id: "user-1", email: "test@example.com" },
+      body: { name: "Safe Project", status: "deleting" },
+    };
+    validateCreateProject(createReq, mockRes, () => {
+      nextCalled = true;
+    });
+    assert.strictEqual(nextCalled, true);
+    assert.strictEqual("status" in createReq.body, false, "validateCreateProject must strip status");
+
+    nextCalled = false;
+    const updateReq: any = {
+      user: { id: "user-1", email: "test@example.com" },
+      params: { id: "proj-1" },
+      body: { name: "Safe Update", status: "deleting" },
+    };
+    validateUpdateProject(updateReq, mockRes, () => {
+      nextCalled = true;
+    });
+    assert.strictEqual(nextCalled, true);
+    assert.strictEqual("status" in updateReq.body, false, "validateUpdateProject must strip status");
+
+    capturedUpdateData = null;
+    await mockedUpdateProject(
+      {
+        user: { id: "user-1", email: "test@example.com" },
+        params: { id: "proj-1" },
+        body: { name: "Bypass Attempt", status: "deleting" },
+      } as any,
+      mockRes
+    );
+    assert.strictEqual("status" in capturedUpdateData, false, "updateProject controller must never forward status");
+
+    let capturedCreateData: any = null;
+    mockedProjectService.createProject = async (userId: string, data: any) => {
+      capturedCreateData = data;
+      return { id: "proj-new", userId, status: "idle", ...data };
+    };
+    delete require.cache[controllerPath];
+    const { createProject: mockedCreateProject } = require("../project.controller");
+    await mockedCreateProject(
+      {
+        user: { id: "user-1", email: "test@example.com" },
+        body: { name: "Create Bypass Attempt", status: "deleting" },
+      } as any,
+      mockRes
+    );
+    assert.strictEqual("status" in capturedCreateData, false, "createProject controller must never forward status");
+    console.log("   ✓ Project.status mass assignment blocked across validation and controllers");
   } finally {
     if (hadServiceCache && originalServiceEntry) {
       require.cache[servicePath] = originalServiceEntry;

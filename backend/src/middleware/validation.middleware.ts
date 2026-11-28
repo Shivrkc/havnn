@@ -184,7 +184,6 @@ const createProjectSchema = z.object({
     .regex(/^[a-zA-Z0-9_./-]+$/, "Branch name contains invalid characters")
     .optional()
     .nullable(),
-  status: z.string().max(50).optional().nullable(),
 });
 
 export const validateCreateProject = (

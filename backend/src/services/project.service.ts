@@ -19,7 +19,6 @@ export interface CreateProjectInput {
   repositoryName?: string;
   repositoryUrl?: string;
   branch?: string;
-  status?: string;
 }
 
 export interface UpdateProjectInput {
@@ -28,7 +27,6 @@ export interface UpdateProjectInput {
   repositoryName?: string;
   repositoryUrl?: string;
   branch?: string;
-  status?: string;
 }
 
 export const createProject = async (userId: string, data: CreateProjectInput) => {
@@ -39,7 +37,7 @@ export const createProject = async (userId: string, data: CreateProjectInput) =>
       repositoryName: data.repositoryName,
       repositoryUrl: data.repositoryUrl,
       branch: data.branch ?? "main",
-      status: data.status ?? "idle",
+      status: "idle",
       userId,
     },
   });
@@ -228,7 +226,6 @@ export const updateUserProject = async (
       ...(data.repositoryName !== undefined && { repositoryName: data.repositoryName }),
       ...(data.repositoryUrl !== undefined && { repositoryUrl: data.repositoryUrl }),
       ...(data.branch !== undefined && { branch: data.branch }),
-      ...(data.status !== undefined && { status: data.status }),
     },
   });
 };
@@ -287,13 +284,13 @@ export const deleteUserProject = async (
 
       const lockRows = await tx.$executeRaw`
         INSERT INTO "SystemLock" ("key", "holder", "acquiredAt", "expiresAt", "updatedAt")
-        VALUES (${lockKey}, ${holderToken}, NOW(), NOW() + (${leaseTtlMs} * INTERVAL '1 millisecond'), NOW())
+        VALUES (${lockKey}, ${holderToken}, clock_timestamp(), clock_timestamp() + (${leaseTtlMs} * INTERVAL '1 millisecond'), clock_timestamp())
         ON CONFLICT ("key") DO UPDATE
         SET "holder" = ${holderToken},
-            "acquiredAt" = NOW(),
-            "expiresAt" = NOW() + (${leaseTtlMs} * INTERVAL '1 millisecond'),
-            "updatedAt" = NOW()
-        WHERE "SystemLock"."expiresAt" < NOW();
+            "acquiredAt" = clock_timestamp(),
+            "expiresAt" = clock_timestamp() + (${leaseTtlMs} * INTERVAL '1 millisecond'),
+            "updatedAt" = clock_timestamp()
+        WHERE "SystemLock"."expiresAt" < clock_timestamp();
       `;
 
       if (lockRows === 0) {
@@ -344,16 +341,16 @@ export const deleteUserProject = async (
   }
 
   let leaseLost = false;
-  let renewInFlight = false;
-  const renewTimer = setInterval(() => {
-    if (leaseLost || renewInFlight) return;
-    renewInFlight = true;
-    prisma.$executeRaw`
+  let activeRenewPromise: Promise<void> | null = null;
+  const triggerLeaseRenewal = () => {
+    if (leaseLost || activeRenewPromise) return;
+    activeRenewPromise = prisma.$executeRaw`
       UPDATE "SystemLock"
-      SET "expiresAt" = NOW() + (${leaseTtlMs} * INTERVAL '1 millisecond'), "updatedAt" = NOW()
+      SET "expiresAt" = clock_timestamp() + (${leaseTtlMs} * INTERVAL '1 millisecond'),
+          "updatedAt" = clock_timestamp()
       WHERE "key" = ${lockKey}
         AND "holder" = ${holderToken}
-        AND "expiresAt" >= NOW();
+        AND "expiresAt" >= clock_timestamp();
     `
       .then((updatedCount) => {
         if (updatedCount === 0) {
@@ -366,9 +363,10 @@ export const deleteUserProject = async (
         // Transient renewal failure handled by explicit verifyDeletionLeaseOwnership checks
       })
       .finally(() => {
-        renewInFlight = false;
+        activeRenewPromise = null;
       });
-  }, leaseRenewMs);
+  };
+  const renewTimer = setInterval(triggerLeaseRenewal, leaseRenewMs);
   renewTimer.unref?.();
 
   try {
@@ -377,6 +375,7 @@ export const deleteUserProject = async (
       deploymentWorker.abortProjectDeployments(id, fence.activeCancelledIds);
       await deploymentWorker.waitForProjectIdle(id, options?.workerIdleTimeoutMs ?? 5000);
 
+      if (activeRenewPromise) await activeRenewPromise;
       if (leaseLost || !(await verifyDeletionLeaseOwnership(lockKey, holderToken))) {
         leaseLost = true;
         throw new Error(`Deletion lease lost for project ${id} before Docker cleanup.`);
@@ -428,6 +427,7 @@ export const deleteUserProject = async (
         );
       }
 
+      if (activeRenewPromise) await activeRenewPromise;
       if (leaseLost || !(await verifyDeletionLeaseOwnership(lockKey, holderToken))) {
         leaseLost = true;
         throw new Error(`Deletion lease lost for project ${id} before image pruning.`);

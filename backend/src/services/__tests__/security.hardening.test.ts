@@ -100,7 +100,7 @@ async function runSecurityHardeningTests() {
     try {
       delete process.env.JWT_SECRET;
       assert.throws(() => {
-        generateToken({ id: "test", email: "test@example.com" });
+        generateToken({ id: "test", email: "test@example.com", tokenVersion: 0 });
       }, /JWT_SECRET environment variable is not defined/, "Must throw fatal error if JWT_SECRET is missing");
     } finally {
       process.env.JWT_SECRET = originalJwtSecret;
@@ -168,7 +168,7 @@ async function runSecurityHardeningTests() {
         emailVerified: true,
       },
     });
-    tokenA = generateToken({ id: userA.id, email: userA.email });
+    tokenA = generateToken({ id: userA.id, email: userA.email, tokenVersion: userA.tokenVersion });
 
     userB = await prisma.user.create({
       data: {
@@ -178,7 +178,7 @@ async function runSecurityHardeningTests() {
         emailVerified: true,
       },
     });
-    tokenB = generateToken({ id: userB.id, email: userB.email });
+    tokenB = generateToken({ id: userB.id, email: userB.email, tokenVersion: userB.tokenVersion });
 
     projectA = await prisma.project.create({
       data: {

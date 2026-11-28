@@ -1,5 +1,6 @@
 import { Response } from "express";
 import { AuthRequest } from "../middleware/auth.middleware";
+import prisma from "../lib/prisma";
 import {
   AI_RATE_LIMIT_WINDOW_MS,
   DEFAULT_GEMINI_MODEL,
@@ -144,7 +145,23 @@ export const queryDeploymentAiHandler = async (req: AuthRequest, res: Response) 
       }
     }
 
-    // 4. Rate Limiting Check (Only consume quota for fresh uncached provider calls)
+    // 4. Verify deployment ownership BEFORE probing cache or consuming rate-limit quota
+    const ownedDeployment = await prisma.deployment.findFirst({
+      where: {
+        id: deploymentId,
+        project: { userId },
+      },
+      select: { id: true },
+    });
+
+    if (!ownedDeployment) {
+      return res.status(404).json({
+        success: false,
+        message: "Deployment not found or access denied.",
+      });
+    }
+
+    // 5. Rate Limiting Check (Only consume quota for fresh uncached provider calls)
     const willHitCache = !bypassCache && aiCacheService.has(deploymentId, selectedMode, selectedAction, question);
     if (!willHitCache) {
       const rateCheck = aiRateLimiter.isAllowed(userId);

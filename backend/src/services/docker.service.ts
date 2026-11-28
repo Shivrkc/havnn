@@ -532,19 +532,13 @@ export async function executeDockerBuild(
     };
 
     // 4. Construct approved Docker build CLI arguments with verifiable HAVN ownership labels
-    const dockerArgs = [
-      "build",
-      "--file", path.resolve(repoDir, dockerfilePath),
-      "--tag", imageTag,
-      "--label", "managed-by=havn",
-      "--label", `deployment-id=${deploymentId}`,
-      ...(depRecord?.projectId ? ["--label", `project-id=${depRecord.projectId}`] : []),
-      "--load",
-      "--progress", "plain",
-      "--no-cache",
-      "--network", "default",
-      repoDir, // STRICT CONTEXT: workspaceDir/repo ONLY
-    ];
+    const dockerArgs = buildDockerBuildArgs({
+      repoDir,
+      dockerfilePath,
+      imageTag,
+      deploymentId,
+      projectId: depRecord?.projectId,
+    });
 
     // 5. Spawn Docker process
     let isSettled = false;
@@ -989,6 +983,39 @@ export async function inspectImageExposedPort(
   });
 }
 
+export interface DockerBuildArgsOptions {
+  repoDir: string;
+  dockerfilePath: string;
+  imageTag: string;
+  deploymentId: string;
+  projectId?: string | null;
+  buildNetwork?: string;
+}
+
+/**
+ * Constructs Docker build CLI arguments with strict context boundaries and configurable build network.
+ */
+export function buildDockerBuildArgs(options: DockerBuildArgsOptions): string[] {
+  const buildNetwork =
+    options.buildNetwork?.trim() ||
+    process.env.DOCKER_BUILD_NETWORK?.trim() ||
+    "default";
+
+  return [
+    "build",
+    "--file", path.resolve(options.repoDir, options.dockerfilePath),
+    "--tag", options.imageTag,
+    "--label", "managed-by=havn",
+    "--label", `deployment-id=${options.deploymentId}`,
+    ...(options.projectId ? ["--label", `project-id=${options.projectId}`] : []),
+    "--load",
+    "--progress", "plain",
+    "--no-cache",
+    "--network", buildNetwork,
+    options.repoDir, // STRICT CONTEXT: workspaceDir/repo ONLY
+  ];
+}
+
 export interface StartContainerOptions {
   deploymentId: string;
   projectId: string;
@@ -996,23 +1023,15 @@ export interface StartContainerOptions {
   internalPort?: number;
   envVars?: Record<string, string>;
   abortSignal?: AbortSignal;
-}
-
-export interface ContainerStartResult {
-  containerId: string;
-  containerName: string;
-  hostPort: number;
-  internalPort: number;
-  localUrl: string;
+  readOnlyRootFs?: boolean;
+  containerUser?: string;
+  network?: string;
 }
 
 /**
- * Spawns an isolated application container with least-privilege security flags,
- * resource quotas, loopback-only dynamic port publishing, and havn labels.
+ * Constructs least-privilege Docker run CLI arguments for application containers.
  */
-export async function startApplicationContainer(
-  options: StartContainerOptions
-): Promise<ContainerStartResult> {
+export function buildApplicationContainerArgs(options: StartContainerOptions): string[] {
   const { deploymentId, projectId, imageTag } = options;
   const rawPort = options.internalPort || DEFAULT_INTERNAL_PORT;
   const internalPort =
@@ -1021,9 +1040,12 @@ export async function startApplicationContainer(
       : DEFAULT_INTERNAL_PORT;
 
   const containerName = `cloudforge-app-${deploymentId}`;
-
-  // If container with same name already exists from previous attempt, clean it first
-  await stopDockerContainer(containerName).catch(() => {});
+  const readOnlyRootFs =
+    options.readOnlyRootFs ?? (process.env.DOCKER_READ_ONLY_ROOTFS !== "false");
+  const containerUser =
+    options.containerUser?.trim() || process.env.DOCKER_CONTAINER_USER?.trim();
+  const containerNetwork =
+    options.network?.trim() || process.env.DOCKER_CONTAINER_NETWORK?.trim();
 
   const args: string[] = [
     "run",
@@ -1033,8 +1055,14 @@ export async function startApplicationContainer(
     "--label", `project-id=${projectId}`,
     "--label", `deployment-id=${deploymentId}`,
     "-p", `127.0.0.1::${internalPort}`,
+    "--cap-drop=ALL",
     "--security-opt", "no-new-privileges:true",
+    ...(readOnlyRootFs ? ["--read-only"] : []),
     "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
+    "--tmpfs", "/var/tmp:rw,noexec,nosuid,size=32m",
+    "--tmpfs", "/run:rw,noexec,nosuid,size=16m",
+    ...(containerUser ? ["--user", containerUser] : []),
+    ...(containerNetwork ? ["--network", containerNetwork] : []),
     "--memory", CONTAINER_MEMORY_LIMIT,
     "--memory-swap", CONTAINER_MEMORY_SWAP_LIMIT,
     "--cpus", CONTAINER_CPU_LIMIT,
@@ -1052,6 +1080,37 @@ export async function startApplicationContainer(
   }
 
   args.push(imageTag);
+  return args;
+}
+
+export interface ContainerStartResult {
+  containerId: string;
+  containerName: string;
+  hostPort: number;
+  internalPort: number;
+  localUrl: string;
+}
+
+/**
+ * Spawns an isolated application container with least-privilege security flags,
+ * resource quotas, loopback-only dynamic port publishing, and havn labels.
+ */
+export async function startApplicationContainer(
+  options: StartContainerOptions
+): Promise<ContainerStartResult> {
+  const { deploymentId, internalPort: rawPortOpt } = options;
+  const rawPort = rawPortOpt || DEFAULT_INTERNAL_PORT;
+  const internalPort =
+    Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535
+      ? rawPort
+      : DEFAULT_INTERNAL_PORT;
+
+  const containerName = `cloudforge-app-${deploymentId}`;
+
+  // If container with same name already exists from previous attempt, clean it first
+  await stopDockerContainer(containerName).catch(() => {});
+
+  const args = buildApplicationContainerArgs(options);
 
   const containerId = await new Promise<string>((resolve, reject) => {
     let stdout = "";

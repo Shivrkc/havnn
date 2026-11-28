@@ -3,7 +3,10 @@ import assert from "assert";
 import crypto from "crypto";
 import prisma from "../../lib/prisma";
 import { verifyTestDatabaseIdentity } from "../../utils/testDbGuard";
-import { register, login, forgotPassword, changePassword, normalizeEmail } from "../auth.service";
+import { register, login, forgotPassword, resetPassword, changePassword, normalizeEmail } from "../auth.service";
+import { authenticate } from "../../middleware/auth.middleware";
+import { validateJwtSecret } from "../../utils/jwt";
+import jwt from "jsonwebtoken";
 import { AUTH_MESSAGES } from "../../constants/messages";
 
 async function runTest() {
@@ -204,6 +207,96 @@ async function runTest() {
     const loginFinal = await login({ email: expectedNormalizedEmail, password: "FinalValidPass99!" });
     assert.strictEqual(loginFinal.success, true);
     console.log("   ✓ changePassword edge cases and bcrypt 72-byte protection verified");
+
+    // 10. Test F-04: JWT tokenVersion invalidation across changePassword, resetPassword, and legacy tokens
+    console.log("10. Testing F-04 JWT session invalidation across password change/reset...");
+    const callAuthenticate = async (bearerToken: string) => {
+      let status = 200;
+      let body: any = null;
+      let nextCalled = false;
+      const req: any = { headers: { authorization: `Bearer ${bearerToken}` } };
+      const res: any = {
+        status(code: number) {
+          status = code;
+          return res;
+        },
+        json(payload: any) {
+          body = payload;
+          return res;
+        },
+      };
+      await authenticate(req, res, () => {
+        nextCalled = true;
+      });
+      return { status, body, nextCalled, user: req.user };
+    };
+
+    const preChangeToken = loginFinal.token;
+    const preDecoded = jwt.decode(preChangeToken) as any;
+    assert.strictEqual(typeof preDecoded?.tokenVersion, "number", "Issued JWT must include tokenVersion");
+    const preAuth = await callAuthenticate(preChangeToken);
+    assert.strictEqual(preAuth.nextCalled, true, "Valid token must authenticate before password change");
+
+    // Failed password change must NOT invalidate existing session
+    await assert.rejects(() => changePassword(createdUserId!, "WrongCurrentPass!", "AnotherValidPass1!"));
+    const afterFailedAuth = await callAuthenticate(preChangeToken);
+    assert.strictEqual(afterFailedAuth.nextCalled, true, "Failed password change must not invalidate existing JWT");
+
+    // Successful password change invalidates old JWT
+    await changePassword(createdUserId!, "FinalValidPass99!", "RotatedPass123!");
+    const afterChangeOldAuth = await callAuthenticate(preChangeToken);
+    assert.strictEqual(afterChangeOldAuth.nextCalled, false);
+    assert.strictEqual(afterChangeOldAuth.status, 401, "Old JWT must be rejected after changePassword");
+
+    const postChangeLogin = await login({ email: expectedNormalizedEmail, password: "RotatedPass123!" });
+    const postChangeAuth = await callAuthenticate(postChangeLogin.token);
+    assert.strictEqual(postChangeAuth.nextCalled, true, "Newly issued JWT must work after changePassword");
+
+    // Successful password reset invalidates postChangeLogin JWT
+    const rawResetToken = crypto.randomBytes(32).toString("hex");
+    const resetTokenHash = crypto.createHash("sha256").update(rawResetToken).digest("hex");
+    await prisma.passwordResetToken.create({
+      data: {
+        userId: createdUserId!,
+        tokenHash: resetTokenHash,
+        expiresAt: new Date(Date.now() + 15 * 60 * 1000),
+      },
+    });
+    await resetPassword(rawResetToken, "ResetPass999!");
+    const afterResetOldAuth = await callAuthenticate(postChangeLogin.token);
+    assert.strictEqual(afterResetOldAuth.nextCalled, false);
+    assert.strictEqual(afterResetOldAuth.status, 401, "Old JWT must be rejected after resetPassword");
+
+    const postResetLogin = await login({ email: expectedNormalizedEmail, password: "ResetPass999!" });
+    assert.strictEqual((await callAuthenticate(postResetLogin.token)).nextCalled, true);
+
+    // Legacy JWT without tokenVersion claim must be rejected
+    const legacyToken = jwt.sign(
+      { id: createdUserId!, email: expectedNormalizedEmail },
+      process.env.JWT_SECRET!,
+      { expiresIn: "1h" }
+    );
+    const legacyAuth = await callAuthenticate(legacyToken);
+    assert.strictEqual(legacyAuth.nextCalled, false);
+    assert.strictEqual(legacyAuth.status, 401, "Legacy JWT without tokenVersion must be rejected");
+    console.log("   ✓ F-04 JWT session invalidation & legacy token rejection verified");
+
+    // 11. Test F-10: JWT secret strength validation (UTF-8 bytes, placeholders, prod vs dev)
+    console.log("11. Testing F-10 JWT secret strength validation...");
+    assert.throws(() => validateJwtSecret(undefined, "production"), /FATAL: JWT_SECRET/);
+    assert.throws(() => validateJwtSecret("   ", "production"), /FATAL: JWT_SECRET/);
+    assert.throws(() => validateJwtSecret("too-short", "production"), /32 UTF-8 bytes/);
+    assert.throws(() => validateJwtSecret("a".repeat(32), "production"), /32 UTF-8 bytes/);
+    assert.throws(() => validateJwtSecret("your-secret-key-at-least-32-bytes", "production"), /32 UTF-8 bytes/);
+    assert.throws(() => validateJwtSecret("havn-isolated-test-jwt-secret-not-for-production", "production"), /32 UTF-8 bytes/);
+    assert.throws(() => validateJwtSecret("🚀".repeat(7) + "abc", "production"), /32 UTF-8 bytes/); // 31 UTF-8 bytes
+    assert.strictEqual(validateJwtSecret("🚀".repeat(8), "production"), "🚀".repeat(8)); // 32 UTF-8 bytes
+    assert.strictEqual(
+      validateJwtSecret("xK9#mP2$vL5!qR8@wZ4^nT7&bY1*cF6%", "production"),
+      "xK9#mP2$vL5!qR8@wZ4^nT7&bY1*cF6%"
+    );
+    assert.strictEqual(validateJwtSecret("short", "development"), "short");
+    console.log("   ✓ F-10 JWT secret UTF-8 byte & placeholder checks verified");
 
     console.log("\n==================================================================");
     console.log("  ALL AUTH EMAIL NORMALIZATION TESTS PASSED SUCCESSFULLY!         ");

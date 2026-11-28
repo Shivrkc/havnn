@@ -62,6 +62,31 @@ export function isDeploymentWorkerEnabled(
 }
 
 /**
+ * Fail-closed guard for public untrusted Docker workload execution.
+ * Outside production, local dev/test execution is allowed; in production,
+ * operators must explicitly attest ALLOW_UNTRUSTED_DOCKER_WORKLOADS=true
+ * (indicating a dedicated network-isolated sandboxed runner).
+ */
+export function isUntrustedDockerExecutionAllowed(
+  env: NodeJS.ProcessEnv = process.env
+): boolean {
+  if (env.NODE_ENV !== "production") {
+    return true;
+  }
+  return env.ALLOW_UNTRUSTED_DOCKER_WORKLOADS?.trim().toLowerCase() === "true";
+}
+
+export function assertUntrustedDockerExecutionAllowed(
+  env: NodeJS.ProcessEnv = process.env
+): void {
+  if (!isUntrustedDockerExecutionAllowed(env)) {
+    throw new Error(
+      "SECURITY_GUARD: Refusing to run untrusted Docker workloads in production without ALLOW_UNTRUSTED_DOCKER_WORKLOADS=true on an isolated runner."
+    );
+  }
+}
+
+/**
  * Synchronizes Project.status enforcing the Newest-Only Invariant:
  * An older deployment must NEVER overwrite the project status produced by a newer deployment.
  */
@@ -186,11 +211,13 @@ export class DeploymentWorker {
    * Starts the background worker, safety poller, crash recovery reaper, and liveness reconciler.
    * Refuses to start when worker execution is disabled via ENABLE_DEPLOYMENT_WORKER / production API mode.
    */
-  public async start(): Promise<void> {
-    if (!isDeploymentWorkerEnabled()) {
+  public async start(env: NodeJS.ProcessEnv = process.env): Promise<void> {
+    if (!isDeploymentWorkerEnabled(env)) {
       this.stop();
       return;
     }
+
+    assertUntrustedDockerExecutionAllowed(env);
 
     this.isStopped = false;
     await this.recoverStaleDeployments();

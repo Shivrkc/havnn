@@ -300,11 +300,29 @@ async function runPhaseBTests() {
       let disconnected = false;
       const standaloneEnv: NodeJS.ProcessEnv = {
         NODE_ENV: "production",
+        ALLOW_UNTRUSTED_DOCKER_WORKLOADS: "true",
         DATABASE_URL: process.env.DATABASE_URL,
         ENCRYPTION_KEY:
           process.env.ENCRYPTION_KEY ||
           "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
       };
+      // Fail-closed guard: production standalone worker must refuse without ALLOW_UNTRUSTED_DOCKER_WORKLOADS=true
+      await assert.rejects(
+        () =>
+          startStandaloneWorker({
+            runtimeDir: tempRuntimeDir,
+            preflights: {
+              env: {
+                NODE_ENV: "production",
+                DATABASE_URL: standaloneEnv.DATABASE_URL,
+                ENCRYPTION_KEY: standaloneEnv.ENCRYPTION_KEY,
+              },
+              checkDatabase: async () => {},
+              checkDocker: async () => {},
+            },
+          }),
+        /SECURITY_GUARD/
+      );
       // Ensure global worker gate reflects worker startup cleanly
       process.env.ENABLE_DEPLOYMENT_WORKER = "true";
       const standaloneWorker = trackWorker(new DeploymentWorker(`standalone-${unique}`));

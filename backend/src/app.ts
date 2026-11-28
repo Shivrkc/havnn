@@ -1,5 +1,6 @@
 import express from "express";
 import cors from "cors";
+import { sanitizeErrorMessage } from "./utils/sanitizer";
 import authRoutes from "./routes/auth.routes";
 import projectRoutes from "./routes/project.routes";
 import githubRoutes from "./routes/github.routes";
@@ -69,5 +70,50 @@ app.use("/api/auth", authRoutes);
 app.use("/api/projects", projectRoutes);
 app.use("/api/github", githubRoutes);
 app.use("/api/deployments", deploymentRoutes);
+
+// Global JSON error handler (must be registered after all routes)
+app.use(
+  (
+    err: any,
+    _req: express.Request,
+    res: express.Response,
+    _next: express.NextFunction
+  ) => {
+    const isProd = process.env.NODE_ENV === "production";
+    const isCorsError =
+      typeof err?.message === "string" &&
+      err.message.includes("CORS policy violation");
+
+    const status = isCorsError
+      ? 403
+      : typeof err?.status === "number" && err.status >= 400 && err.status < 600
+      ? err.status
+      : typeof err?.statusCode === "number" && err.statusCode >= 400 && err.statusCode < 600
+      ? err.statusCode
+      : 500;
+
+    if (status >= 500) {
+      console.error("[API_ERROR]", sanitizeErrorMessage(err));
+    }
+
+    let message: string;
+    if (isCorsError) {
+      message = "CORS policy violation: Access denied from this origin.";
+    } else if (err?.type === "entity.parse.failed") {
+      message = "Malformed JSON request body.";
+    } else if (err?.type === "entity.too.large") {
+      message = "Request payload too large.";
+    } else if (status >= 500 && isProd) {
+      message = "Internal server error.";
+    } else {
+      message = sanitizeErrorMessage(err) || "Request failed.";
+    }
+
+    return res.status(status).json({
+      success: false,
+      message,
+    });
+  }
+);
 
 export default app;

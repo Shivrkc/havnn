@@ -10,9 +10,12 @@ import {
   executeDockerBuild,
   inspectDockerImageSize,
   deleteDockerImage,
+  buildDockerBuildArgs,
+  buildApplicationContainerArgs,
   BuildLogBatcher,
   BUILD_LOG_FLUSH_INTERVAL_MS,
 } from "../docker.service";
+import { assertUntrustedDockerExecutionAllowed } from "../deployment.worker";
 import { BuildContext } from "../git.service";
 import { MAX_IMAGE_SIZE_BYTES, SCRATCH_ROOT_DIR } from "../../constants/build.constants";
 import { LogStream } from "@prisma/client";
@@ -684,6 +687,64 @@ async function runTests() {
         await fs.promises.rm(ws, { recursive: true, force: true }).catch(() => {});
         await prisma.deployment.deleteMany({ where: { id: batchDeployment.id } }).catch(() => {});
       }
+    }
+
+    // ----------------------------------------------------------------
+    // TEST 10: CONTAINER & BUILD HARDENING FLAGS & PRODUCTION GUARD
+    // ----------------------------------------------------------------
+    console.log("[TEST 10/10] Container Hardening Flags, Build Network & Production Guard");
+    {
+      const runArgs = buildApplicationContainerArgs({
+        deploymentId: "dep-hardened-1",
+        projectId: "proj-hardened-1",
+        imageTag: "cloudforge/deployment-dep-hardened-1:abc1234",
+        internalPort: 8080,
+        containerUser: "10001:10001",
+        network: "havn-isolated-net",
+        envVars: {
+          NODE_ENV: "production",
+          "BAD;KEY": "evil",
+        },
+      });
+
+      assert(runArgs.includes("--cap-drop=ALL"), "Must drop all Linux capabilities");
+      assert(runArgs.includes("no-new-privileges:true"), "Must enforce no-new-privileges");
+      assert(runArgs.includes("--read-only"), "Must enforce read-only rootfs by default");
+      assert(runArgs.includes("/tmp:rw,noexec,nosuid,size=64m"), "Must mount bounded noexec /tmp");
+      assert(runArgs.includes("/var/tmp:rw,noexec,nosuid,size=32m"), "Must mount bounded noexec /var/tmp");
+      assert(runArgs.includes("/run:rw,noexec,nosuid,size=16m"), "Must mount bounded noexec /run");
+      assert(runArgs.includes("10001:10001"), "Must support non-root --user");
+      assert(runArgs.includes("havn-isolated-net"), "Must support isolated --network");
+      assert(runArgs.includes("127.0.0.1::8080"), "Must bind loopback-only dynamic port");
+      assert(runArgs.includes("--memory") && runArgs.includes("--cpus") && runArgs.includes("--pids-limit"), "Must preserve resource quotas");
+      assert(!runArgs.some((a) => a.includes("BAD;KEY")), "Must reject invalid env var keys");
+      assert(!runArgs.some((a) => a.includes("docker.sock")), "Must never mount Docker socket");
+      assert(!runArgs.includes("--privileged"), "Must never use --privileged");
+
+      const buildArgs = buildDockerBuildArgs({
+        repoDir: path.resolve(SCRATCH_ROOT_DIR, "dep-hardened-1", "repo"),
+        dockerfilePath: "Dockerfile",
+        imageTag: "cloudforge/deployment-dep-hardened-1:abc1234",
+        deploymentId: "dep-hardened-1",
+        projectId: "proj-hardened-1",
+        buildNetwork: "none",
+      });
+      const netIdx = buildArgs.indexOf("--network");
+      assert.strictEqual(buildArgs[netIdx + 1], "none", "Build network override must be respected");
+
+      // Fail-closed production untrusted-workload guard
+      assert.throws(
+        () => assertUntrustedDockerExecutionAllowed({ NODE_ENV: "production" }),
+        /SECURITY_GUARD/
+      );
+      assert.doesNotThrow(() =>
+        assertUntrustedDockerExecutionAllowed({
+          NODE_ENV: "production",
+          ALLOW_UNTRUSTED_DOCKER_WORKLOADS: "true",
+        })
+      );
+      assert.doesNotThrow(() => assertUntrustedDockerExecutionAllowed({ NODE_ENV: "test" }));
+      console.log("   ✓ Container hardening flags, build network config, and fail-closed prod guard verified\n");
     }
   } finally {
     for (const tag of createdImageTags) {

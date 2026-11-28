@@ -769,22 +769,77 @@ export const stopDeploymentHandler = async (req: AuthRequest, res: Response) => 
       ? req.params.deploymentId[0]
       : req.params.deploymentId;
 
-    const deployment = await prisma.deployment.findFirst({
-      where: {
-        id: deploymentId,
-        project: { userId },
-      },
-      include: { project: true },
-    });
+    const stopOutcome = await prisma.$transaction(async (tx) => {
+      const claimStop = await tx.deployment.updateMany({
+        where: {
+          id: deploymentId,
+          project: { userId },
+          status: { in: ["RUNNING", "STARTING"] },
+        },
+        data: {
+          status: "STOPPED",
+          completedAt: new Date(),
+        },
+      });
 
-    if (!deployment) {
+      if (claimStop.count === 0) {
+        const existing = await tx.deployment.findFirst({
+          where: {
+            id: deploymentId,
+            project: { userId },
+          },
+          select: { id: true, status: true },
+        });
+
+        if (!existing) {
+          return { outcome: "not_found" as const };
+        }
+
+        if (existing.status === "STOPPED") {
+          return { outcome: "conflict" as const, status: existing.status };
+        }
+
+        return { outcome: "invalid_state" as const, status: existing.status };
+      }
+
+      const updated = await tx.deployment.findUnique({
+        where: { id: deploymentId },
+      });
+
+      if (!updated) {
+        return { outcome: "not_found" as const };
+      }
+
+      // Clear Project.liveDeploymentId ONLY when it still references this stopped deployment
+      await tx.project.updateMany({
+        where: {
+          id: updated.projectId,
+          liveDeploymentId: deploymentId,
+        },
+        data: {
+          status: "stopped",
+          liveDeploymentId: null,
+        },
+      });
+
+      return { outcome: "stopped" as const, deployment: updated };
+    }, { maxWait: 5000 });
+
+    if (stopOutcome.outcome === "not_found") {
       return res.status(404).json({ success: false, message: "Deployment not found or access denied." });
     }
 
-    if (deployment.status !== "RUNNING" && deployment.status !== "STARTING") {
+    if (stopOutcome.outcome === "conflict") {
+      return res.status(409).json({
+        success: false,
+        message: "Deployment is already stopped or status has changed.",
+      });
+    }
+
+    if (stopOutcome.outcome === "invalid_state") {
       return res.status(400).json({
         success: false,
-        message: `Cannot stop deployment in status ${deployment.status}. Only RUNNING or STARTING deployments can be stopped.`,
+        message: `Cannot stop deployment in status ${stopOutcome.status}. Only RUNNING or STARTING deployments can be stopped.`,
       });
     }
 
@@ -794,27 +849,10 @@ export const stopDeploymentHandler = async (req: AuthRequest, res: Response) => 
       await stopDockerContainer(containerName).catch(() => {});
     }
 
-    // Update deployment status to STOPPED
-    const updated = await prisma.deployment.update({
-      where: { id: deploymentId },
-      data: {
-        status: "STOPPED",
-        completedAt: new Date(),
-      },
-    });
-
-    // If this was the active live deployment, update project status
-    if (deployment.project.liveDeploymentId === deployment.id) {
-      await prisma.project.update({
-        where: { id: deployment.projectId },
-        data: { status: "stopped", liveDeploymentId: null },
-      });
-    }
-
     return res.status(200).json({
       success: true,
       message: "Deployment stopped successfully.",
-      deployment: updated,
+      deployment: stopOutcome.deployment,
     });
   } catch (error) {
     console.error("Error stopping deployment:", error);

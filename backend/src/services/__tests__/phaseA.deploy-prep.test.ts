@@ -19,6 +19,11 @@ import {
   generateConnectUrl,
   handleCallback,
 } from "../github.service";
+import { validateApiEnvironment } from "../../utils/envValidation";
+import { startApiServer } from "../../server";
+import { getHealth, getReadiness, createReadinessHandler } from "../../controllers/health.controller";
+import app from "../../app";
+import http from "http";
 
 async function runPhaseATests() {
   console.log("==================================================================");
@@ -332,6 +337,167 @@ async function runPhaseATests() {
         else process.env[k] = v;
       }
     }
+  }
+
+  // --------------------------------------------------------------------------
+  // 6. F-05 API Startup Validation, Graceful Shutdown & Global JSON Error Handler
+  // --------------------------------------------------------------------------
+  console.log("[TEST 6/6] API startup validation, graceful shutdown & global JSON error handler...");
+  {
+    const invalidProd = validateApiEnvironment({ NODE_ENV: "production" });
+    assert.strictEqual(invalidProd.valid, false, "Production env missing required vars must fail");
+    assert.ok(invalidProd.errors.length >= 4, "Must report missing DATABASE_URL, ENCRYPTION_KEY, JWT_SECRET, FRONTEND_URL");
+
+    const validProd = validateApiEnvironment({
+      NODE_ENV: "production",
+      DATABASE_URL: "postgresql://user:pass@localhost:5432/havn",
+      ENCRYPTION_KEY: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      JWT_SECRET: "xK9#mP2$vL5!qR8@wZ4^nT7&bY1*cF6%",
+      FRONTEND_URL: "https://app.havn.co.in",
+    });
+    assert.strictEqual(validProd.valid, true, `Valid prod env must pass: ${validProd.errors.join(", ")}`);
+
+    // Verify startApiServer refuses invalid production startup before binding
+    await assert.rejects(
+      () => startApiServer({ port: 0, env: { NODE_ENV: "production" }, registerSignalHandlers: false }),
+      /API startup configuration invalid/
+    );
+
+    // Verify idempotent graceful shutdown & global JSON error handler (malformed JSON + CORS)
+    const savedNodeEnv = process.env.NODE_ENV;
+    const savedFrontendUrl = process.env.FRONTEND_URL;
+    try {
+      process.env.NODE_ENV = "production";
+      process.env.FRONTEND_URL = "https://app.havn.co.in";
+      const srv = http.createServer(app);
+      await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+      const port = (srv.address() as any).port;
+
+      try {
+        const badJsonRes = await fetch(`http://127.0.0.1:${port}/api/auth/login`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{bad-json",
+        });
+        assert.strictEqual(badJsonRes.status, 400);
+        const badJsonBody = (await badJsonRes.json()) as any;
+        assert.strictEqual(badJsonBody.success, false);
+        assert.strictEqual(badJsonBody.message, "Malformed JSON request body.");
+
+        const corsRes = await fetch(`http://127.0.0.1:${port}/api/health`, {
+          headers: { Origin: "https://evil.example.com" },
+        });
+        assert.strictEqual(corsRes.status, 403);
+        const corsBody = (await corsRes.json()) as any;
+        assert.strictEqual(corsBody.success, false);
+        assert.match(corsBody.message, /CORS policy violation/);
+      } finally {
+        await new Promise<void>((r) => srv.close(() => r()));
+      }
+
+      const apiHandle = await startApiServer({
+        port: 0,
+        env: { NODE_ENV: "test", ENABLE_DEPLOYMENT_WORKER: "false" },
+        registerSignalHandlers: false,
+      });
+      await Promise.all([apiHandle.shutdown("test-1"), apiHandle.shutdown("test-2")]);
+      assert.strictEqual(apiHandle.server.listening, false, "Server must close cleanly on shutdown");
+    } finally {
+      if (savedNodeEnv === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = savedNodeEnv;
+      if (savedFrontendUrl === undefined) delete process.env.FRONTEND_URL;
+      else process.env.FRONTEND_URL = savedFrontendUrl;
+    }
+    console.log("   ✓ API startup validation, graceful shutdown, and JSON error handler verified\n");
+  }
+
+  // --------------------------------------------------------------------------
+  // 7. F-09 Liveness (/api/health) & Database Readiness (/api/health/ready)
+  // --------------------------------------------------------------------------
+  console.log("[TEST 7/7] Liveness & Database Readiness (/api/health/ready)...");
+  {
+    const srv = http.createServer(app);
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+    const port = (srv.address() as any).port;
+
+    const origQueryRaw = prisma.$queryRaw.bind(prisma);
+    try {
+      // 1. Liveness & readiness healthy against real isolated DB (shared prisma client)
+      const liveRes = await fetch(`http://127.0.0.1:${port}/api/health`);
+      assert.strictEqual(liveRes.status, 200);
+      assert.deepStrictEqual(await liveRes.json(), {
+        status: "ok",
+        service: "HAVN Backend",
+        version: "1.0.0",
+      });
+
+      const readyOkRes = await fetch(`http://127.0.0.1:${port}/api/health/ready`);
+      assert.strictEqual(readyOkRes.status, 200);
+      assert.deepStrictEqual(await readyOkRes.json(), {
+        status: "ready",
+        database: "connected",
+      });
+
+      // 2. When DB fails, liveness stays 200 and readiness returns 503 with zero secret/SQL leakage
+      let queryRawCalls = 0;
+      (prisma as any).$queryRaw = async () => {
+        queryRawCalls++;
+        throw new Error("postgresql://user:supersecret@db.internal:5432/neondb connection refused");
+      };
+
+      const liveDuringOutage = await fetch(`http://127.0.0.1:${port}/api/health`);
+      assert.strictEqual(liveDuringOutage.status, 200);
+
+      const readyFailRes = await fetch(`http://127.0.0.1:${port}/api/health/ready`);
+      assert.strictEqual(readyFailRes.status, 503);
+      const readyFailText = await readyFailRes.text();
+      assert.deepStrictEqual(JSON.parse(readyFailText), {
+        status: "not_ready",
+        database: "unavailable",
+      });
+      assert.strictEqual(readyFailText.includes("supersecret"), false);
+      assert.strictEqual(readyFailText.includes("postgresql://"), false);
+      assert.strictEqual(queryRawCalls, 1, "Readiness must use shared prisma.$queryRaw");
+
+      // 3. Timeout returns 503 without unhandled rejection when underlying query settles/rejects late
+      const slowHandler = createReadinessHandler({
+        timeoutMs: 50,
+        checkDatabase: () =>
+          new Promise((_, reject) => setTimeout(() => reject(new Error("late db error")), 120)),
+      });
+      let slowStatus = 0;
+      let slowBody: any = null;
+      await slowHandler({} as any, {
+        status(c: number) {
+          slowStatus = c;
+          return this;
+        },
+        json(b: any) {
+          slowBody = b;
+          return this;
+        },
+      } as any);
+      assert.strictEqual(slowStatus, 503);
+      assert.deepStrictEqual(slowBody, { status: "not_ready", database: "unavailable" });
+      await new Promise((r) => setTimeout(r, 150)); // allow late rejection to settle cleanly
+
+      // 4. Graceful shutdown does not crash when readiness is requested
+      const apiHandle = await startApiServer({
+        port: 0,
+        env: { NODE_ENV: "test", ENABLE_DEPLOYMENT_WORKER: "false" },
+        registerSignalHandlers: false,
+      });
+      const apiPort = (apiHandle.server.address() as any).port;
+      await Promise.all([
+        fetch(`http://127.0.0.1:${apiPort}/api/health/ready`).catch(() => null),
+        apiHandle.shutdown("readiness-test"),
+      ]);
+      assert.strictEqual(apiHandle.server.listening, false);
+    } finally {
+      (prisma as any).$queryRaw = origQueryRaw;
+      await new Promise<void>((r) => srv.close(() => r()));
+    }
+    console.log("   ✓ Liveness, readiness 200/503, bounded timeout, and graceful shutdown verified\n");
   }
 
   console.log("==================================================================");

@@ -585,6 +585,33 @@ async function runTests() {
       await prisma.systemLock.deleteMany({ where: { key: staleLockKey } });
       await prisma.project.deleteMany({ where: { id: staleProj.id } });
       console.log("   ✓ Lease renewal, active-lease blocking, and stale-owner release guard verified\n");
+
+      // Client Date.now() clock-skew immunity: skewed client clock must NOT cause premature lease expiry
+      const skewProj = await prisma.project.create({
+        data: {
+          name: `P3 ClockSkew ${runId}`,
+          userId: userA.id,
+          repositoryName: "owner/repo-skew",
+          repositoryUrl: "https://github.com/owner/repo-skew",
+        },
+      });
+      createdProjectIds.push(skewProj.id);
+      const origDateNow = Date.now;
+      try {
+        // Simulate client clock 60s behind/ahead
+        Date.now = () => origDateNow() - 60_000;
+        const deletedSkew = await deleteUserProject(skewProj.id, userA.id, {
+          leaseTtlMs: 3000,
+          leaseRenewMs: 800,
+          cleanupContainersFn: async () => ({ containerIds: [], failed: [] }),
+        });
+        assert.ok(deletedSkew, "Deletion lease must rely on PostgreSQL clock, not client Date.now()");
+      } finally {
+        Date.now = origDateNow;
+        await prisma.systemLock.deleteMany({ where: { key: `havn_delete_${skewProj.id}` } }).catch(() => {});
+        await prisma.project.deleteMany({ where: { id: skewProj.id } }).catch(() => {});
+      }
+      console.log("   ✓ Client/DB clock-skew immunity verified\n");
     }
 
     // ----------------------------------------------------------------

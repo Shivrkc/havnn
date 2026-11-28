@@ -12,6 +12,7 @@ import {
 } from "../ai.service";
 import { buildDeploymentAiContext } from "../ai-context.builder";
 import { aiRateLimiter, queryDeploymentAiHandler } from "../../controllers/ai.controller";
+import { aiCacheService } from "../ai-cache.service";
 import {
   BEGINNER_SYSTEM_PROMPT,
   EXPERT_SYSTEM_PROMPT,
@@ -768,8 +769,98 @@ async function runDeploymentAiTests() {
     assert.strictEqual(aiRateLimiter.getTrackedUserCount(), 1, "Active user must remain tracked during window");
     console.log("  ✓ Test 20 passed: AI rate-limiter evicts stale entries without affecting active windows\n");
 
+    // --------------------------------------------------------------------------
+    // TEST 21: F-08 AI Cache Ownership Side-Channel Prevention
+    // --------------------------------------------------------------------------
+    console.log("Running Test 21: F-08 AI cache existence & quota isolation on unauthorized requests...");
+    aiRateLimiter.reset();
+    aiCacheService.clear();
+    setAiClientOverride(mockAiClient);
+
+    const makeMockRes = () => {
+      let status = 0;
+      let body: any = null;
+      const res: any = {
+        setHeader: () => {},
+        status: (code: number) => {
+          status = code;
+          return {
+            json: (data: any) => {
+              body = data;
+              return res;
+            },
+          };
+        },
+      };
+      return { res, getStatus: () => status, getBody: () => body };
+    };
+
+    // 1. Owner retrieves uncached result (populates cache) and then cached result
+    const ownerMissRes = makeMockRes();
+    await queryDeploymentAiHandler(
+      { user: { id: userA.id }, params: { deploymentId: deploymentA.id }, body: { mode: "expert", action: "summary" } } as any,
+      ownerMissRes.res
+    );
+    assert.strictEqual(ownerMissRes.getStatus(), 200);
+    assert.strictEqual(ownerMissRes.getBody()?.data?.cached, false);
+
+    const ownerHitRes = makeMockRes();
+    await queryDeploymentAiHandler(
+      { user: { id: userA.id }, params: { deploymentId: deploymentA.id }, body: { mode: "expert", action: "summary" } } as any,
+      ownerHitRes.res
+    );
+    assert.strictEqual(ownerHitRes.getStatus(), 200);
+    assert.strictEqual(ownerHitRes.getBody()?.data?.cached, true);
+
+    // 2. Unauthorized userB must NOT trigger aiCacheService.has/get or aiRateLimiter.isAllowed
+    const origHas = aiCacheService.has.bind(aiCacheService);
+    const origGet = aiCacheService.get.bind(aiCacheService);
+    const origIsAllowed = aiRateLimiter.isAllowed.bind(aiRateLimiter);
+    let cacheHasCalls = 0;
+    let cacheGetCalls = 0;
+    let rateLimiterCallsForB = 0;
+
+    try {
+      (aiCacheService as any).has = (...args: any[]) => {
+        cacheHasCalls++;
+        return (origHas as any)(...args);
+      };
+      (aiCacheService as any).get = (...args: any[]) => {
+        cacheGetCalls++;
+        return (origGet as any)(...args);
+      };
+      (aiRateLimiter as any).isAllowed = (uid: string) => {
+        if (uid === userB.id) rateLimiterCallsForB++;
+        return origIsAllowed(uid);
+      };
+
+      const unauthCachedRes = makeMockRes();
+      await queryDeploymentAiHandler(
+        { user: { id: userB.id }, params: { deploymentId: deploymentA.id }, body: { mode: "expert", action: "summary" } } as any,
+        unauthCachedRes.res
+      );
+      assert.strictEqual(unauthCachedRes.getStatus(), 404);
+      assert.strictEqual(unauthCachedRes.getBody()?.message, "Deployment not found or access denied.");
+
+      const unauthUncachedRes = makeMockRes();
+      await queryDeploymentAiHandler(
+        { user: { id: userB.id }, params: { deploymentId: failedDep.id }, body: { mode: "beginner", action: "analysis" } } as any,
+        unauthUncachedRes.res
+      );
+      assert.strictEqual(unauthUncachedRes.getStatus(), 404);
+
+      assert.strictEqual(cacheHasCalls, 0, "Unauthorized request must NEVER call aiCacheService.has");
+      assert.strictEqual(cacheGetCalls, 0, "Unauthorized request must NEVER call aiCacheService.get");
+      assert.strictEqual(rateLimiterCallsForB, 0, "Unauthorized request must NEVER consume AI quota");
+    } finally {
+      (aiCacheService as any).has = origHas;
+      (aiCacheService as any).get = origGet;
+      (aiRateLimiter as any).isAllowed = origIsAllowed;
+    }
+    console.log("  ✓ Test 21 passed: Unauthorized AI requests return 404 before cache/quota checks\n");
+
     console.log("==================================================================");
-    console.log("  ALL 20 MODULE 7 AI ASSISTANT REGRESSION TESTS PASSED!          ");
+    console.log("  ALL 21 MODULE 7 AI ASSISTANT REGRESSION TESTS PASSED!          ");
     console.log("==================================================================");
   } finally {
     // Teardown test entities

@@ -127,6 +127,7 @@ export const login = async (data: LoginData) => {
     {
       id: user.id,
       email: user.email,
+      tokenVersion: user.tokenVersion,
     },
     data.rememberMe === true ? "7d" : "1d"
   );
@@ -265,6 +266,7 @@ export const loginWithGoogle = async (code: string) => {
   const token = generateToken({
     id: user.id,
     email: user.email,
+    tokenVersion: user.tokenVersion,
   });
 
   return {
@@ -465,6 +467,7 @@ export const loginWithGithub = async (code: string) => {
   const token = generateToken({
     id: user.id,
     email: user.email,
+    tokenVersion: user.tokenVersion,
   });
 
   return {
@@ -690,6 +693,7 @@ export const resetPassword = async (
       data: {
         password: hashedPassword,
         provider: "credentials",
+        tokenVersion: { increment: 1 },
       },
     }),
 
@@ -763,6 +767,7 @@ export const changePassword = async (
     where: { id: userId },
     data: {
       password: hashedPassword,
+      tokenVersion: { increment: 1 },
     },
   });
 

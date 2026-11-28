@@ -15,6 +15,7 @@ model User {
   avatar              String?
   provider            String                   @default("credentials")
   emailVerified       Boolean                  @default(false)
+  tokenVersion        Int                      @default(0)
   verificationTokens  EmailVerificationToken[]
   projects            Project[]
   githubAccount       GithubAccount?

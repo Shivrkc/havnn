@@ -11,7 +11,11 @@ if (isTestExecution()) {
 }
 
 import prisma from "./lib/prisma";
-import { DeploymentWorker, deploymentWorker } from "./services/deployment.worker";
+import {
+  DeploymentWorker,
+  deploymentWorker,
+  assertUntrustedDockerExecutionAllowed,
+} from "./services/deployment.worker";
 import { verifyDockerDaemon } from "./services/docker.service";
 import { encryptToken, decryptToken } from "./utils/crypto";
 import { sanitizeErrorMessage } from "./utils/sanitizer";
@@ -146,6 +150,8 @@ export async function startStandaloneWorker(
     throw new Error("Standalone worker cannot start when ENABLE_DEPLOYMENT_WORKER is disabled.");
   }
 
+  assertUntrustedDockerExecutionAllowed(env);
+
   env.ENABLE_DEPLOYMENT_WORKER = "true";
 
   await runWorkerPreflights({
@@ -224,7 +230,7 @@ export async function startStandaloneWorker(
   stopPollTimer.unref();
 
   try {
-    await worker.start();
+    await worker.start(env);
     console.log(
       `[WorkerEntrypoint] DeploymentWorker (${worker.workerId}) active with local Docker daemon verified.`
     );
