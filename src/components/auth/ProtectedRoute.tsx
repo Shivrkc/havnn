@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Navigate } from "react-router-dom";
-import { getCurrentUser } from "../../services/auth.service";
+import { getCurrentUser, logout } from "../../services/auth.service";
 import { ROUTES } from "../../constants/routes";
 
 interface ProtectedRouteProps {
@@ -25,7 +25,7 @@ export default function ProtectedRoute({
         await getCurrentUser();
         setIsAuthenticated(true);
       } catch {
-        localStorage.removeItem("token");
+        logout();
         setIsAuthenticated(false);
       } finally {
         setLoading(false);

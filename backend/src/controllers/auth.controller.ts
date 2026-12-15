@@ -4,6 +4,13 @@ import { Request, Response } from "express";
 import * as authService from "../services/auth.service";
 import { AuthRequest } from "../middleware/auth.middleware";
 import { sendTestEmail } from "../services/email.service";
+import { AUTH_MESSAGES } from "../constants/messages";
+import { sanitizeErrorMessage } from "../utils/sanitizer";
+
+const KNOWN_LOGIN_ERROR_MESSAGES = new Set([
+  AUTH_MESSAGES.INVALID_CREDENTIALS,
+  "Please verify your email before logging in.",
+]);
 
 export const registerUser = async (req: Request, res: Response) => {
   try {
@@ -24,9 +31,17 @@ export const loginUser = async (req: Request, res: Response) => {
 
     return res.status(200).json(result);
   } catch (error: any) {
-    return res.status(400).json({
+    if (typeof error?.message === "string" && KNOWN_LOGIN_ERROR_MESSAGES.has(error.message)) {
+      return res.status(400).json({
+        success: false,
+        message: error.message,
+      });
+    }
+
+    console.error("Login failed:", sanitizeErrorMessage(error));
+    return res.status(500).json({
       success: false,
-      message: error.message,
+      message: "Unable to complete login right now.",
     });
   }
 };

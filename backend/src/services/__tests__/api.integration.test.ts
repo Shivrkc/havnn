@@ -267,8 +267,24 @@ async function runApiIntegrationTests() {
     assert.strictEqual(badLoginRes.status, 400);
     assert.strictEqual(badLoginRes.body.message, "Invalid email or password");
 
+    // Unexpected Prisma/internal errors return sanitized 500 without leaking file paths or schema details
+    const origFindUnique = prisma.user.findUnique.bind(prisma.user);
+    (prisma.user as any).findUnique = async () => {
+      throw new Error("Invalid prisma.user.findUnique() invocation in C:\\secret\\path: column User.tokenVersion does not exist");
+    };
+    try {
+      const dbErrLoginRes = await request("/api/auth/login", {
+        method: "POST",
+        body: { email: userA.email, password: newPasswordA },
+      });
+      assert.strictEqual(dbErrLoginRes.status, 500);
+      assert.strictEqual(dbErrLoginRes.body.success, false);
+      assert.strictEqual(dbErrLoginRes.body.message, "Unable to complete login right now.");
+    } finally {
+      (prisma.user as any).findUnique = origFindUnique;
+    }
 
-    console.log("   ✓ Auth & JWT validation, expiry & tokenVersion invalidation verified\n");
+    console.log("   ✓ Auth & JWT validation, expiry, error sanitization & tokenVersion invalidation verified\n");
 
     // ------------------------------------------------------------------------
     // C. DEPLOYMENT API HTTP TESTS

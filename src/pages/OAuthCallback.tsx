@@ -27,6 +27,7 @@ const OAuthCallback = () => {
         .then((data) => {
           if (data?.token) {
             localStorage.setItem("token", data.token);
+            sessionStorage.removeItem("token");
             navigate("/dashboard", { replace: true });
           } else {
             navigate("/login?error=auth_failed", { replace: true });
