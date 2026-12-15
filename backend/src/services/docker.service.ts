@@ -1456,8 +1456,13 @@ export async function stopDockerContainer(
       });
 
       rmChild.on("close", (rmCode) => {
-        // Exit code 0 or container not found (already gone) is considered clean removal
-        if (rmCode === 0 || rmStderr.includes("No such container") || rmStderr.includes("not found")) {
+        // Exit code 0, container not found, or removal already in progress is considered clean removal
+        if (
+          rmCode === 0 ||
+          rmStderr.includes("No such container") ||
+          rmStderr.includes("not found") ||
+          rmStderr.includes("is already in progress")
+        ) {
           resolve();
         } else {
           reject(new Error(`Failed to remove container ${containerNameOrId}: ${rmStderr.trim()}`));

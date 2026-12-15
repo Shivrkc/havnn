@@ -1293,7 +1293,7 @@ export class DeploymentWorker {
       }
 
       return { promoted: true, alreadyTerminal: false, retiredIds };
-    }, { maxWait: 5000 });
+    }, { maxWait: 10000, timeout: 15000 });
 
     if (!promotion.promoted) {
       // Clean up candidate container without disturbing active live deployment

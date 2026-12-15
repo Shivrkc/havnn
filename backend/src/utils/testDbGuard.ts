@@ -402,19 +402,32 @@ export async function verifyTestDatabaseIdentity(
   let rows: Array<{
     database_name?: string;
     server_version?: string;
-  }>;
+  }> = [];
 
-  try {
-    const rawRows = await prismaClient.$queryRawUnsafe(
-      "SELECT current_database() AS database_name, current_setting('server_version') AS server_version"
-    );
-    rows = Array.isArray(rawRows)
-      ? (rawRows as Array<{ database_name?: string; server_version?: string }>)
-      : [];
-  } catch (error: any) {
-    throw new Error(
-      `FATAL [TEST ISOLATION]: Unable to verify test database identity (${error?.message || "query failed"}).`
-    );
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const rawRows = await prismaClient.$queryRawUnsafe(
+        "SELECT current_database() AS database_name, current_setting('server_version') AS server_version"
+      );
+      rows = Array.isArray(rawRows)
+        ? (rawRows as Array<{ database_name?: string; server_version?: string }>)
+        : [];
+      break;
+    } catch (error: any) {
+      const msg = error?.message || "query failed";
+      const isTransientPoolError =
+        error?.code === "P1017" ||
+        /Server has closed the connection|Timed out fetching a new connection from the connection pool/i.test(
+          msg
+        );
+      if (isTransientPoolError && attempt < 3) {
+        await new Promise((r) => setTimeout(r, 750 * attempt));
+        continue;
+      }
+      throw new Error(
+        `FATAL [TEST ISOLATION]: Unable to verify test database identity (${msg}).`
+      );
+    }
   }
 
   const row = Array.isArray(rows) ? rows[0] : undefined;
