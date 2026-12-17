@@ -7,3 +7,6 @@ coverage/
 .env*
 !.env.example
 backend/scratch/
+test-results/
+playwright-report/
+playwright/.cache/
