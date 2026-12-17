@@ -6,6 +6,53 @@ export interface EnvironmentValidationResult {
   errors: string[];
 }
 
+export type TrustProxyValue = boolean | number | string;
+
+const ALLOWED_TRUST_PROXY_PRESETS = new Set(["loopback", "linklocal", "uniquelocal"]);
+
+/**
+ * Resolves TRUST_PROXY into a safe Express `trust proxy` setting.
+ * Defaults to `false` when unset/disabled and maps `true`/`1` to 1 hop (e.g. Render proxy).
+ */
+export function resolveTrustProxySetting(raw?: string): {
+  valid: boolean;
+  value: TrustProxyValue;
+  error?: string;
+} {
+  const trimmed = raw?.trim();
+  if (!trimmed || trimmed.toLowerCase() === "false" || trimmed === "0") {
+    return { valid: true, value: false };
+  }
+
+  if (trimmed.toLowerCase() === "true" || trimmed === "1") {
+    return { valid: true, value: 1 };
+  }
+
+  if (/^\d+$/.test(trimmed)) {
+    const hops = Number(trimmed);
+    if (hops >= 1 && hops <= 10) {
+      return { valid: true, value: hops };
+    }
+    return {
+      valid: false,
+      value: false,
+      error: "TRUST_PROXY hop count must be an integer between 1 and 10.",
+    };
+  }
+
+  const preset = trimmed.toLowerCase();
+  if (ALLOWED_TRUST_PROXY_PRESETS.has(preset)) {
+    return { valid: true, value: preset };
+  }
+
+  return {
+    valid: false,
+    value: false,
+    error:
+      "TRUST_PROXY must be false, 0, true, an integer (1-10), or one of: loopback, linklocal, uniquelocal.",
+  };
+}
+
 /**
  * Validates required environment configuration for the API server in production.
  * Preserves local development and test workflows outside NODE_ENV=production.
@@ -72,6 +119,11 @@ export function validateApiEnvironment(
     } catch {
       errors.push("FRONTEND_URL is not a valid URL.");
     }
+  }
+
+  const trustProxy = resolveTrustProxySetting(env.TRUST_PROXY);
+  if (!trustProxy.valid && trustProxy.error) {
+    errors.push(trustProxy.error);
   }
 
   return {

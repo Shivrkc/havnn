@@ -184,8 +184,8 @@ export const oauthExchangeLimiter = rateLimiterStore.createMiddleware({
   keyGenerator: (req) => `oauth-exchange:ip:${getClientIp(req)}`,
 });
 
-// 8. Deployment creation rate limiter
-// Per-User: 10 deployments created per 5 minutes to prevent deployment pipeline spam
+// 8. Deployment creation & restart rate limiter
+// Per-User: 10 deployments created/restarted per 5 minutes to prevent deployment pipeline spam
 export const deploymentCreationLimiter = rateLimiterStore.createMiddleware({
   windowMs: 5 * 60 * 1000,
   max: 10,
@@ -194,4 +194,22 @@ export const deploymentCreationLimiter = rateLimiterStore.createMiddleware({
     const userId = req.user?.id || getClientIp(req);
     return `deploy-create:user:${userId}`;
   },
+});
+
+// 9. Email verification rate limiter
+// Per-IP: 20 attempts per 15 minutes
+export const verifyEmailLimiter = rateLimiterStore.createMiddleware({
+  windowMs: 15 * 60 * 1000,
+  max: 20,
+  message: "Too many email verification requests. Please try again later.",
+  keyGenerator: (req) => `verify-email:ip:${getClientIp(req)}`,
+});
+
+// 10. OAuth initiation & callback rate limiter
+// Per-IP: 30 attempts per 15 minutes to prevent OAuthState table flooding
+export const oauthFlowLimiter = rateLimiterStore.createMiddleware({
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  message: "Too many OAuth authentication requests. Please try again later.",
+  keyGenerator: (req) => `oauth-flow:ip:${getClientIp(req)}`,
 });

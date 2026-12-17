@@ -1,5 +1,6 @@
 import { Router } from "express";
 import { authenticate } from "../middleware/auth.middleware";
+import { deploymentCreationLimiter } from "../middleware/rateLimit.middleware";
 import {
   getDeploymentById,
   getDeploymentLogs,
@@ -23,7 +24,7 @@ router.get("/:deploymentId/runtime-logs", getDeploymentRuntimeLogs);
 router.get("/:deploymentId", getDeploymentById);
 router.post("/:deploymentId/cancel", cancelDeployment);
 router.post("/:deploymentId/stop", stopDeploymentHandler);
-router.post("/:deploymentId/restart", (req, res) => { restartDeploymentHandler(req, res); });
+router.post("/:deploymentId/restart", deploymentCreationLimiter, (req, res) => { restartDeploymentHandler(req, res); });
 router.post("/:deploymentId/ai/query", queryDeploymentAiHandler);
 
 export default router;

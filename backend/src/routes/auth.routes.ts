@@ -32,6 +32,8 @@ import {
   loginAccountLimiter,
   registerIpLimiter,
   oauthExchangeLimiter,
+  verifyEmailLimiter,
+  oauthFlowLimiter,
 } from "../middleware/rateLimit.middleware";
 
 import {
@@ -49,7 +51,7 @@ const router = Router();
 */
 
 // GitHub OAuth
-router.get("/github", async (req: Request, res: Response) => {
+router.get("/github", oauthFlowLimiter, async (req: Request, res: Response) => {
   const clientId = process.env.GITHUB_CLIENT_ID;
 
   if (!clientId) {
@@ -73,10 +75,10 @@ router.get("/github", async (req: Request, res: Response) => {
 
   return res.redirect(githubAuthUrl);
 });
-router.get("/github/callback", githubLoginCallback);
+router.get("/github/callback", oauthFlowLimiter, githubLoginCallback);
 
 // Google OAuth
-router.get("/google", async (req: Request, res: Response) => {
+router.get("/google", oauthFlowLimiter, async (req: Request, res: Response) => {
   const clientId = process.env.GOOGLE_CLIENT_ID;
 
   if (!clientId) {
@@ -101,7 +103,7 @@ router.get("/google", async (req: Request, res: Response) => {
 
   return res.redirect(googleAuthUrl);
 });
-router.get("/google/callback", googleCallback);
+router.get("/google/callback", oauthFlowLimiter, googleCallback);
 
 // OAuth One-time Code Exchange
 router.post("/oauth/exchange", oauthExchangeLimiter, exchangeOAuthCode);
@@ -109,7 +111,7 @@ router.post("/oauth/exchange", oauthExchangeLimiter, exchangeOAuthCode);
 Existing Authentication Routes
 */
 
-router.get("/verify-email", verifyEmail);
+router.get("/verify-email", verifyEmailLimiter, verifyEmail);
 
 router.post("/test-email", testEmailLimiter, testEmail);
 

@@ -1,6 +1,7 @@
 import express from "express";
 import cors from "cors";
 import { sanitizeErrorMessage } from "./utils/sanitizer";
+import { resolveTrustProxySetting } from "./utils/envValidation";
 import authRoutes from "./routes/auth.routes";
 import projectRoutes from "./routes/project.routes";
 import githubRoutes from "./routes/github.routes";
@@ -9,19 +10,16 @@ import deploymentRoutes from "./routes/deployment.routes";
 
 const app = express();
 
-// Configure reverse proxy trust if explicitly enabled
-const trustProxyEnv = process.env.TRUST_PROXY;
-if (trustProxyEnv) {
-  if (trustProxyEnv === "true" || trustProxyEnv === "1") {
-    app.set("trust proxy", 1);
-  } else if (!isNaN(Number(trustProxyEnv))) {
-    app.set("trust proxy", Number(trustProxyEnv));
-  } else {
-    app.set("trust proxy", trustProxyEnv);
-  }
-} else {
-  app.set("trust proxy", false);
+export function configureTrustProxy(
+  targetApp: express.Express = app,
+  rawTrustProxy: string | undefined = process.env.TRUST_PROXY
+): void {
+  const resolved = resolveTrustProxySetting(rawTrustProxy);
+  targetApp.set("trust proxy", resolved.valid ? resolved.value : false);
 }
+
+// Configure reverse proxy trust if explicitly enabled (fail-closed to false if invalid)
+configureTrustProxy(app, process.env.TRUST_PROXY);
 
 // Disable information disclosure
 app.disable("x-powered-by");

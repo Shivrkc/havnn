@@ -314,8 +314,201 @@ async function runTest() {
       await prisma.user.deleteMany({ where: { id: rlUser.id } }).catch(() => {});
     }
 
+    console.log("\n5. Testing TRUST_PROXY validation, spoofed X-Forwarded-For & multi-hop proxies...");
+    const { resolveTrustProxySetting, validateApiEnvironment } = await import("../../utils/envValidation");
+    const { configureTrustProxy } = await import("../../app");
+
+    assert.strictEqual(resolveTrustProxySetting(undefined).value, false);
+    assert.strictEqual(resolveTrustProxySetting("false").value, false);
+    assert.strictEqual(resolveTrustProxySetting("0").value, false);
+    assert.strictEqual(resolveTrustProxySetting("true").value, 1);
+    assert.strictEqual(resolveTrustProxySetting("1").value, 1);
+    assert.strictEqual(resolveTrustProxySetting("2").value, 2);
+    assert.strictEqual(resolveTrustProxySetting("loopback").value, "loopback");
+    assert.strictEqual(resolveTrustProxySetting("all").valid, false);
+    assert.strictEqual(resolveTrustProxySetting("0").valid, true);
+    assert.strictEqual(resolveTrustProxySetting("99").valid, false);
+
+    const invalidProdEnv = validateApiEnvironment({
+      NODE_ENV: "production",
+      DATABASE_URL: "postgresql://user:pass@localhost:5432/db",
+      ENCRYPTION_KEY: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      JWT_SECRET: "a-very-strong-production-jwt-secret-with-high-entropy-64-chars-1234",
+      FRONTEND_URL: "https://app.havn.cloud",
+      TRUST_PROXY: "all",
+    });
+    assert.strictEqual(invalidProdEnv.valid, false);
+    assert.ok(invalidProdEnv.errors.some((e) => e.includes("TRUST_PROXY")));
+
+    // Verify spoofed X-Forwarded-For is ignored when TRUST_PROXY=1 (single proxy hop like Render)
+    configureTrustProxy(app, "1");
+    try {
+      const ipProbeRes = await makeRequest({
+        hostname: "127.0.0.1",
+        port,
+        path: "/api/auth/verify-email",
+        method: "GET",
+        headers: {
+          "X-Forwarded-For": "1.2.3.4, 203.0.113.77",
+        },
+      });
+      // Request reaches handler (400 missing token, not 429) and rate limiter uses rightmost proxy hop
+      assert.strictEqual(ipProbeRes.statusCode, 400);
+      assert.ok(
+        (rateLimiterStore as any).hits.has("verify-email:ip:203.0.113.77"),
+        "TRUST_PROXY=1 must extract rightmost Render hop (203.0.113.77), ignoring spoofed 1.2.3.4"
+      );
+      assert.strictEqual(
+        (rateLimiterStore as any).hits.has("verify-email:ip:1.2.3.4"),
+        false,
+        "Spoofed leftmost X-Forwarded-For IP must not be trusted"
+      );
+
+      // With TRUST_PROXY=2 (two trusted proxies), 2nd-from-right is extracted while leftmost spoofed IP is still ignored
+      configureTrustProxy(app, "2");
+      await makeRequest({
+        hostname: "127.0.0.1",
+        port,
+        path: "/api/auth/verify-email",
+        method: "GET",
+        headers: {
+          "X-Forwarded-For": "9.9.9.9, 198.51.100.12, 203.0.113.77",
+        },
+      });
+      assert.ok(
+        (rateLimiterStore as any).hits.has("verify-email:ip:198.51.100.12"),
+        "TRUST_PROXY=2 must extract 2nd hop from right (198.51.100.12)"
+      );
+      assert.strictEqual(
+        (rateLimiterStore as any).hits.has("verify-email:ip:9.9.9.9"),
+        false,
+        "Spoofed leftmost IP must remain untrusted under TRUST_PROXY=2"
+      );
+    } finally {
+      configureTrustProxy(app, process.env.TRUST_PROXY);
+    }
+    console.log("   ✓ TRUST_PROXY validation & spoofed X-Forwarded-For resistance verified");
+
+    console.log("\n6. Testing rate limiting for /api/auth/verify-email (limit = 20)...");
+    rateLimiterStore.reset();
+    for (let i = 1; i <= 20; i++) {
+      const res = await makeRequest({
+        hostname: "127.0.0.1",
+        port,
+        path: "/api/auth/verify-email",
+        method: "GET",
+      });
+      assert.strictEqual(res.statusCode, 400, `Attempt ${i} should pass limiter`);
+    }
+    const verifyBlocked = await makeRequest({
+      hostname: "127.0.0.1",
+      port,
+      path: "/api/auth/verify-email",
+      method: "GET",
+    });
+    assert.strictEqual(verifyBlocked.statusCode, 429);
+    console.log("   ✓ /api/auth/verify-email rate limiting blocked 21st request with 429");
+
+    console.log("\n7. Testing rate limiting for OAuth initiation /api/auth/google (limit = 30)...");
+    rateLimiterStore.reset();
+    const prevGoogleClientId = process.env.GOOGLE_CLIENT_ID;
+    delete process.env.GOOGLE_CLIENT_ID;
+    try {
+      for (let i = 1; i <= 30; i++) {
+        const res = await makeRequest({
+          hostname: "127.0.0.1",
+          port,
+          path: "/api/auth/google",
+          method: "GET",
+        });
+        assert.strictEqual(res.statusCode, 500, `Attempt ${i} should reach handler (500 unconfigured)`);
+      }
+      const oauthBlocked = await makeRequest({
+        hostname: "127.0.0.1",
+        port,
+        path: "/api/auth/google",
+        method: "GET",
+      });
+      assert.strictEqual(oauthBlocked.statusCode, 429);
+    } finally {
+      if (prevGoogleClientId !== undefined) process.env.GOOGLE_CLIENT_ID = prevGoogleClientId;
+    }
+    console.log("   ✓ OAuth initiation rate limiting blocked 31st request with 429");
+
+    console.log("\n8. Testing rate limiting for /api/deployments/:id/restart (limit = 10)...");
+    rateLimiterStore.reset();
+    const restartUser = await prisma.user.create({
+      data: {
+        name: "Restart RL User",
+        email: `restart-rl-${Date.now()}@example.com`,
+        password: "HashedPassword123!",
+        provider: "credentials",
+        emailVerified: true,
+      },
+    });
+    try {
+      const jwt = await import("../../utils/jwt");
+      const restartToken = jwt.generateToken({
+        id: restartUser.id,
+        email: restartUser.email,
+        tokenVersion: restartUser.tokenVersion,
+      });
+      for (let i = 1; i <= 10; i++) {
+        const res = await makeRequest({
+          hostname: "127.0.0.1",
+          port,
+          path: "/api/deployments/nonexistent-dep-id/restart",
+          method: "POST",
+          headers: { Authorization: `Bearer ${restartToken}` },
+        });
+        assert.strictEqual(res.statusCode, 404, `Attempt ${i} should pass limiter and return 404`);
+      }
+      const restartBlocked = await makeRequest({
+        hostname: "127.0.0.1",
+        port,
+        path: "/api/deployments/nonexistent-dep-id/restart",
+        method: "POST",
+        headers: { Authorization: `Bearer ${restartToken}` },
+      });
+      assert.strictEqual(restartBlocked.statusCode, 429);
+    } finally {
+      await prisma.user.deleteMany({ where: { id: restartUser.id } }).catch(() => {});
+    }
+    console.log("   ✓ Deployment restart rate limiting blocked 11th request with 429");
+
+    console.log("\n9. Testing production CORS origin rejection...");
+    const prevNodeEnv = process.env.NODE_ENV;
+    const prevFrontendUrl = process.env.FRONTEND_URL;
+    process.env.NODE_ENV = "production";
+    process.env.FRONTEND_URL = "https://havn.vercel.app";
+    try {
+      const badCors = await makeRequest({
+        hostname: "127.0.0.1",
+        port,
+        path: "/api/health",
+        method: "GET",
+        headers: { Origin: "http://localhost:3000" },
+      });
+      assert.strictEqual(badCors.statusCode, 403);
+
+      const goodCors = await makeRequest({
+        hostname: "127.0.0.1",
+        port,
+        path: "/api/health",
+        method: "GET",
+        headers: { Origin: "https://havn.vercel.app" },
+      });
+      assert.strictEqual(goodCors.statusCode, 200);
+    } finally {
+      if (prevNodeEnv !== undefined) process.env.NODE_ENV = prevNodeEnv;
+      else delete process.env.NODE_ENV;
+      if (prevFrontendUrl !== undefined) process.env.FRONTEND_URL = prevFrontendUrl;
+      else delete process.env.FRONTEND_URL;
+    }
+    console.log("   ✓ Production CORS rejected localhost origin (403) and accepted exact FRONTEND_URL (200)");
+
     console.log("\n==================================================================");
-    console.log("  ALL PASSWORD ENDPOINT RATE LIMITING TESTS PASSED!               ");
+    console.log("  ALL RATE LIMITING, PROXY & CORS SECURITY TESTS PASSED!          ");
     console.log("==================================================================");
   } finally {
     globalThis.fetch = originalFetch;
