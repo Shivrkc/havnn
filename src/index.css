@@ -113,6 +113,10 @@ body {
   }
 }
 
+[data-reduce-motion="true"] .animate-tech-marquee {
+  animation: none !important;
+}
+
 /* Custom Scrollbar */
 ::-webkit-scrollbar {
   width: 8px;

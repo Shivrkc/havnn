@@ -22,7 +22,7 @@ import Footer from '../layout/Footer';
  * - Background LandingSkyCanvas and Vanta clouds are preserved and optimized.
  */
 export default function CinematicLanding() {
-  const { isCinematicActive } = useMotionEnvironment();
+  const { isCinematicActive, reduceMotion, setReduceMotion } = useMotionEnvironment();
   const heroRef = useRef<HTMLDivElement>(null);
 
   // Global document scroll progress for background sky atmosphere
@@ -41,8 +41,11 @@ export default function CinematicLanding() {
   const heroShowcaseOpacity = useTransform(heroScrollProgress, [0, 0.85, 1], [1, 0.9, 0.5]);
 
   return (
-    <MotionConfig reducedMotion={import.meta.env.DEV ? 'never' : 'user'}>
-      <div className="flex flex-col relative w-full selection:bg-blue-600/30">
+    <MotionConfig reducedMotion={reduceMotion ? 'always' : 'never'}>
+      <div
+        data-reduce-motion={reduceMotion ? 'true' : 'false'}
+        className="flex flex-col relative w-full selection:bg-blue-600/30"
+      >
 
         {/* Consolidated Ambient Sky Canvas in Background with Window Scroll Atmosphere */}
         <LandingSkyCanvas
@@ -90,6 +93,22 @@ export default function CinematicLanding() {
           <Faq />
           <FinalCta />
           <Footer />
+        </div>
+
+        {/* Accessible Visitor Reduce Motion Control */}
+        <div className="fixed bottom-4 right-4 z-40">
+          <button
+            type="button"
+            aria-pressed={reduceMotion}
+            onClick={() => setReduceMotion(!reduceMotion)}
+            className="inline-flex items-center gap-2 rounded-full border border-slate-300/80 dark:border-slate-700/80 bg-white/85 dark:bg-slate-900/85 backdrop-blur-md px-3.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 shadow-sm hover:bg-white dark:hover:bg-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 transition-colors cursor-pointer"
+          >
+            <span
+              aria-hidden="true"
+              className={`h-2 w-2 rounded-full ${reduceMotion ? 'bg-amber-500' : 'bg-emerald-500'}`}
+            />
+            <span>{reduceMotion ? 'Reduce Motion: On' : 'Reduce Motion'}</span>
+          </button>
         </div>
 
       </div>

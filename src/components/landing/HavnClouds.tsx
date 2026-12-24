@@ -2,6 +2,7 @@ import React, { useEffect, useRef } from 'react';
 import * as THREE from 'three';
 import CLOUDS, { VantaEffect } from 'vanta/dist/vanta.clouds.min';
 import { useTheme } from '../../context/ThemeContext';
+import { useMotionPreference } from './motionSystem';
 
 export interface VantaPalette {
   skyColor: number;
@@ -52,8 +53,11 @@ export const HavnClouds: React.FC<HavnCloudsProps> = ({
   scaleMobile = 8.0,
 }) => {
   const { theme } = useTheme();
+  const { reduceMotion } = useMotionPreference();
   const vantaRef = useRef<HTMLDivElement | null>(null);
   const vantaEffectRef = useRef<VantaEffect | null>(null);
+  const reduceMotionRef = useRef(reduceMotion);
+  reduceMotionRef.current = reduceMotion;
 
   const activePalette = theme === 'dark' ? DARK_VANTA_PALETTE : LIGHT_VANTA_PALETTE;
 
@@ -62,14 +66,7 @@ export const HavnClouds: React.FC<HavnCloudsProps> = ({
     const element = vantaRef.current;
     if (!element) return;
 
-    // Check prefers-reduced-motion (strictly respected in production)
-    const mediaQuery =
-      typeof window !== 'undefined' && window.matchMedia
-        ? window.matchMedia('(prefers-reduced-motion: reduce)')
-        : null;
-
-    const isReducedMotion = !import.meta.env.DEV && mediaQuery ? mediaQuery.matches : false;
-    const initialSpeed = isReducedMotion ? 0 : speed;
+    const initialSpeed = reduceMotionRef.current ? 0 : speed;
 
     // Clean up any stale canvas elements to ensure exactly 1 canvas instance
     if (vantaEffectRef.current) {
@@ -115,23 +112,6 @@ export const HavnClouds: React.FC<HavnCloudsProps> = ({
       console.error('[HavnClouds] Failed to initialize Vanta.js CLOUDS:', err);
     }
 
-    // Dynamic listener for prefers-reduced-motion changes
-    const handleMotionChange = (e: MediaQueryListEvent) => {
-      if (vantaEffectRef.current) {
-        vantaEffectRef.current.setOptions({
-          speed: e.matches ? 0 : speed,
-        });
-      }
-    };
-
-    if (mediaQuery) {
-      if (typeof mediaQuery.addEventListener === 'function') {
-        mediaQuery.addEventListener('change', handleMotionChange);
-      } else if (typeof (mediaQuery as any).addListener === 'function') {
-        (mediaQuery as any).addListener(handleMotionChange);
-      }
-    }
-
     // IntersectionObserver to pause Three.js render loop when off-screen and resume when visible
     let isElementVisible = true;
     let observer: IntersectionObserver | null = null;
@@ -142,8 +122,7 @@ export const HavnClouds: React.FC<HavnCloudsProps> = ({
             const effect = vantaEffectRef.current as any;
             if (!effect) return;
             isElementVisible = entry.isIntersecting;
-            const currentReducedMotion = !import.meta.env.DEV && mediaQuery ? mediaQuery.matches : false;
-            if (currentReducedMotion) return;
+            if (reduceMotionRef.current) return;
 
             if (isElementVisible && !document.hidden) {
               // Resume Three.js render loop
@@ -168,8 +147,7 @@ export const HavnClouds: React.FC<HavnCloudsProps> = ({
     const handleVisibility = () => {
       const effect = vantaEffectRef.current as any;
       if (!effect) return;
-      const currentReducedMotion = !import.meta.env.DEV && mediaQuery ? mediaQuery.matches : false;
-      if (currentReducedMotion) return;
+      if (reduceMotionRef.current) return;
 
       if (!document.hidden && isElementVisible) {
         if (!effect.req && typeof effect.animationLoop === 'function') {
@@ -190,14 +168,12 @@ export const HavnClouds: React.FC<HavnCloudsProps> = ({
       if (observer) {
         observer.disconnect();
       }
-      if (mediaQuery) {
-        if (typeof mediaQuery.removeEventListener === 'function') {
-          mediaQuery.removeEventListener('change', handleMotionChange);
-        } else if (typeof (mediaQuery as any).removeListener === 'function') {
-          (mediaQuery as any).removeListener(handleMotionChange);
-        }
-      }
       if (vantaEffectRef.current) {
+        const effectAny = vantaEffectRef.current as any;
+        if (effectAny.req) {
+          window.cancelAnimationFrame(effectAny.req);
+          effectAny.req = null;
+        }
         try {
           vantaEffectRef.current.destroy();
         } catch (err) {
@@ -220,7 +196,23 @@ export const HavnClouds: React.FC<HavnCloudsProps> = ({
     scaleMobile,
   ]);
 
-  // 2. Synchronize theme palette dynamically via setOptions and uniform mutation
+  // 2. Dynamically react to explicit Reduce Motion toggle without recreating WebGL context
+  useEffect(() => {
+    const effect = vantaEffectRef.current as any;
+    if (!effect) return;
+    effect.setOptions?.({ speed: reduceMotion ? 0 : speed });
+    if (reduceMotion) {
+      if (effect.req) {
+        window.cancelAnimationFrame(effect.req);
+        effect.req = null;
+      }
+    } else if (!document.hidden && !effect.req && typeof effect.animationLoop === 'function') {
+      effect.prevNow = null;
+      effect.animationLoop();
+    }
+  }, [reduceMotion, speed]);
+
+  // 3. Synchronize theme palette dynamically via setOptions and uniform mutation
   useEffect(() => {
     if (!vantaEffectRef.current) return;
 

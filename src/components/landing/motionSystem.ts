@@ -1,5 +1,57 @@
-import { useState, useEffect } from 'react';
-import { Transition, MotionValue, useTransform, useReducedMotion } from 'motion/react';
+import { useState, useEffect, useCallback } from 'react';
+import { Transition, MotionValue, useTransform } from 'motion/react';
+
+const REDUCE_MOTION_STORAGE_KEY = 'havn-reduce-motion';
+const MOTION_PREFERENCE_EVENT = 'havn-motion-preference-change';
+
+/**
+ * Reads the visitor's explicit Reduce Motion preference from localStorage.
+ * Always defaults to `false` (cinematic animations enabled) in both dev and prod.
+ */
+export function getExplicitReduceMotion(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.localStorage.getItem(REDUCE_MOTION_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export function setExplicitReduceMotion(enabled: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(REDUCE_MOTION_STORAGE_KEY, String(enabled));
+  } catch {
+    // Ignore storage errors in restricted browsing contexts
+  }
+  window.dispatchEvent(new CustomEvent<boolean>(MOTION_PREFERENCE_EVENT, { detail: enabled }));
+}
+
+export function useMotionPreference() {
+  const [reduceMotion, setReduceMotionState] = useState<boolean>(() => getExplicitReduceMotion());
+
+  useEffect(() => {
+    const syncPreference = () => setReduceMotionState(getExplicitReduceMotion());
+    const handleCustom = (e: Event) => {
+      const detail = (e as CustomEvent<boolean>).detail;
+      setReduceMotionState(typeof detail === 'boolean' ? detail : getExplicitReduceMotion());
+    };
+
+    window.addEventListener(MOTION_PREFERENCE_EVENT, handleCustom);
+    window.addEventListener('storage', syncPreference);
+    return () => {
+      window.removeEventListener(MOTION_PREFERENCE_EVENT, handleCustom);
+      window.removeEventListener('storage', syncPreference);
+    };
+  }, []);
+
+  const setReduceMotion = useCallback((next: boolean) => {
+    setExplicitReduceMotion(next);
+    setReduceMotionState(next);
+  }, []);
+
+  return { reduceMotion, setReduceMotion };
+}
 
 /**
  * Premium quintic-style deceleration curve.
@@ -70,10 +122,11 @@ export const SCENE_INTERVALS = {
 } as const;
 
 /**
- * Hook to detect responsive desktop breakpoint and motion preferences.
+ * Hook to detect responsive desktop breakpoint and explicit visitor motion preference.
+ * Cinematic animations are enabled by default in both development and production.
  */
 export function useMotionEnvironment() {
-  const prefersReduced = useReducedMotion() ?? false;
+  const { reduceMotion, setReduceMotion } = useMotionPreference();
   const [isDesktop, setIsDesktop] = useState<boolean>(() => {
     if (typeof window === 'undefined') return true;
     return window.innerWidth >= 768;
@@ -89,13 +142,13 @@ export function useMotionEnvironment() {
     return () => window.removeEventListener('resize', handleResize);
   }, []);
 
-  // In development, desktop animations run by default without requiring ?motion=on.
-  // In production, user accessibility preference (prefers-reduced-motion) is strictly respected.
-  const isCinematicActive = isDesktop && (import.meta.env.DEV || !prefersReduced);
+  const isCinematicActive = isDesktop && !reduceMotion;
 
   return {
     isDesktop,
-    prefersReduced,
+    prefersReduced: reduceMotion,
+    reduceMotion,
+    setReduceMotion,
     isCinematicActive,
   };
 }
@@ -104,7 +157,7 @@ export function useMotionEnvironment() {
  * Responsive scroll motion scale hook for natural flow sections.
  */
 export function useMotionScale(): number {
-  const shouldReduceMotion = useReducedMotion();
+  const { reduceMotion: shouldReduceMotion } = useMotionPreference();
   const [scale, setScale] = useState<number>(() => {
     if (typeof window === 'undefined') return 1;
     if (window.innerWidth < 640) return 0.4;

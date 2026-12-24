@@ -1,6 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import { MotionValue } from 'motion/react';
 import { useTheme } from '../../context/ThemeContext';
+import { useMotionPreference } from './motionSystem';
 
 interface LandingSkyCanvasProps {
   className?: string;
@@ -21,6 +22,7 @@ export default function LandingSkyCanvas({
   scrollYProgress,
 }: LandingSkyCanvasProps) {
   const { theme } = useTheme();
+  const { reduceMotion } = useMotionPreference();
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
@@ -34,12 +36,7 @@ export default function LandingSkyCanvas({
     let width = (canvas.width = canvas.parentElement?.clientWidth || window.innerWidth);
     let height = (canvas.height = canvas.parentElement?.clientHeight || window.innerHeight);
 
-    const mediaQuery =
-      typeof window !== 'undefined' && window.matchMedia
-        ? window.matchMedia('(prefers-reduced-motion: reduce)')
-        : null;
-
-    let prefersReducedMotion = !import.meta.env.DEV && mediaQuery ? mediaQuery.matches : false;
+    const prefersReducedMotion = reduceMotion;
 
     const handleResize = () => {
       if (!canvas || !canvas.parentElement) return;
@@ -215,7 +212,7 @@ export default function LandingSkyCanvas({
       }
       window.removeEventListener('resize', handleResize);
     };
-  }, [theme, speed, cloudCount, scrollYProgress]);
+  }, [theme, speed, cloudCount, scrollYProgress, reduceMotion]);
 
   return (
     <canvas
