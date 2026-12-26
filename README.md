@@ -1,16 +1,16 @@
-# CloudForge
+# HAVN
 
 > **From Code to Cloud.**
 
-CloudForge is a modern cloud deployment platform built for developers who want a simple and reliable way to deploy applications.
+HAVN is a modern cloud deployment platform built for developers who want a simple and reliable way to deploy applications.
 
-Inspired by platforms like **Vercel**, **Railway**, **Render**, and **Coolify**, CloudForge aims to make deploying projects as simple as pushing code to GitHub.
+Inspired by platforms like **Vercel**, **Railway**, **Render**, and **Coolify**, HAVN aims to make deploying projects as simple as pushing code to GitHub.
 
 ---
 
 ## About
 
-CloudForge is a personal portfolio project focused on building a production-style deployment platform while following modern software engineering practices.
+HAVN is a personal portfolio project focused on building a production-style deployment platform while following modern software engineering practices.
 
 Instead of being a simple frontend clone, the goal is to gradually evolve it into a complete deployment platform with authentication, project management, CI/CD, Docker, cloud infrastructure, and monitoring.
 
@@ -158,7 +158,7 @@ src/
 
 ---
 
-## Why CloudForge?
+## Why HAVN?
 
 This project is being built to explore the engineering behind modern deployment platforms.
 
@@ -174,7 +174,7 @@ Clone the repository
 
 ```bash
 
-git clone [https://github.com/Shivrkc/cloudforge.git](https://github.com/Shivrkc/cloudforge.git)
+git clone [https://github.com/Shivrkc/havnn.git](https://github.com/Shivrkc/havnn.git)
 
 ```
 
@@ -226,4 +226,4 @@ This project is licensed under the MIT License.
 
 **Shiv**
 
-Building CloudForge one commit at a time.
+Building HAVN one commit at a time.
