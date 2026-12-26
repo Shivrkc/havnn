@@ -728,9 +728,43 @@ async function runTests() {
         deploymentId: "dep-hardened-1",
         projectId: "proj-hardened-1",
         buildNetwork: "none",
+        builder: "havn-isolated",
       });
+      assert.strictEqual(buildArgs[0], "buildx", "Builds must use Buildx");
+      assert.strictEqual(buildArgs[1], "build", "Buildx build subcommand must be selected");
+      const builderIdx = buildArgs.indexOf("--builder");
+      assert.strictEqual(buildArgs[builderIdx + 1], "havn-isolated", "Explicit builder must be selected");
       const netIdx = buildArgs.indexOf("--network");
       assert.strictEqual(buildArgs[netIdx + 1], "none", "Build network override must be respected");
+
+      const originalNodeEnv = process.env.NODE_ENV;
+      const originalBuilder = process.env.HAVN_DOCKER_BUILDER;
+      try {
+        process.env.NODE_ENV = "production";
+        delete process.env.HAVN_DOCKER_BUILDER;
+        assert.throws(
+          () => buildDockerBuildArgs({
+            repoDir: path.resolve(SCRATCH_ROOT_DIR, "dep-hardened-1", "repo"),
+            dockerfilePath: "Dockerfile",
+            imageTag: "cloudforge/deployment-dep-hardened-1:abc1234",
+            deploymentId: "dep-hardened-1",
+          }),
+          /SECURITY_GUARD.*HAVN_DOCKER_BUILDER/
+        );
+        process.env.HAVN_DOCKER_BUILDER = "havn-isolated";
+        const productionArgs = buildDockerBuildArgs({
+          repoDir: path.resolve(SCRATCH_ROOT_DIR, "dep-hardened-1", "repo"),
+          dockerfilePath: "Dockerfile",
+          imageTag: "cloudforge/deployment-dep-hardened-1:abc1234",
+          deploymentId: "dep-hardened-1",
+        });
+        assert.strictEqual(productionArgs[productionArgs.indexOf("--builder") + 1], "havn-isolated");
+      } finally {
+        if (originalNodeEnv === undefined) delete process.env.NODE_ENV;
+        else process.env.NODE_ENV = originalNodeEnv;
+        if (originalBuilder === undefined) delete process.env.HAVN_DOCKER_BUILDER;
+        else process.env.HAVN_DOCKER_BUILDER = originalBuilder;
+      }
 
       // Fail-closed production untrusted-workload guard
       assert.throws(
