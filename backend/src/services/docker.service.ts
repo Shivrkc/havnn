@@ -990,19 +990,31 @@ export interface DockerBuildArgsOptions {
   deploymentId: string;
   projectId?: string | null;
   buildNetwork?: string;
+  builder?: string;
 }
 
 /**
- * Constructs Docker build CLI arguments with strict context boundaries and configurable build network.
+ * Constructs Buildx arguments with strict context boundaries.
+ * Production must select an explicitly configured builder; never silently fall back
+ * to Docker's daemon-embedded default builder.
  */
 export function buildDockerBuildArgs(options: DockerBuildArgsOptions): string[] {
   const buildNetwork =
     options.buildNetwork?.trim() ||
     process.env.DOCKER_BUILD_NETWORK?.trim() ||
     "default";
+  const builder = options.builder?.trim() || process.env.HAVN_DOCKER_BUILDER?.trim();
+
+  if (process.env.NODE_ENV === "production" && !builder) {
+    throw new Error(
+      "SECURITY_GUARD: HAVN_DOCKER_BUILDER must name an explicitly provisioned Buildx builder in production."
+    );
+  }
 
   return [
+    "buildx",
     "build",
+    ...(builder ? ["--builder", builder] : []),
     "--file", path.resolve(options.repoDir, options.dockerfilePath),
     "--tag", options.imageTag,
     "--label", "managed-by=havn",
