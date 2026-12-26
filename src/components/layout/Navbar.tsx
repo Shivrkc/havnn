@@ -1,256 +1,256 @@
+// Navbar.tsx
 import { useState, useEffect } from 'react';
-import { Menu, X, Github, Terminal, ArrowRight, Activity } from 'lucide-react';
-import { ActiveView } from '../../types';
+import { Menu, X } from 'lucide-react';
+import { GithubLogo } from '../ui/BrandIcons';
+import { useLocation, useNavigate } from "react-router-dom";
+import { ROUTES } from "../../constants/routes";
+import Logo from "../ui/Logo";
+import ThemeToggle from "../ui/ThemeToggle";
 
 interface NavbarProps {
-  currentView: ActiveView;
-  setView: (view: ActiveView) => void;
-  scrollToSection: (id: string) => void;
+  scrollToSection?: (id: string) => void;
 }
 
-export default function Navbar({ currentView, setView, scrollToSection }: NavbarProps) {
+export default function Navbar({ scrollToSection }: NavbarProps) {
   const [isScrolled, setIsScrolled] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
 
+  const navigate = useNavigate();
+  const location = useLocation();
+
+  const isLanding = location.pathname === ROUTES.HOME;
+  const isLogin = location.pathname === ROUTES.LOGIN;
+  const isSignup = location.pathname === ROUTES.SIGNUP;
+  const isDashboard = location.pathname === ROUTES.DASHBOARD;
+  const isProfile = location.pathname === ROUTES.PROFILE;
+  const isAuthApp = isDashboard || isProfile;
+
   useEffect(() => {
+    let prev = typeof window !== 'undefined' ? window.scrollY > 20 : false;
+    let ticking = false;
+
     const handleScroll = () => {
-      setIsScrolled(window.scrollY > 10);
+      if (!ticking) {
+        requestAnimationFrame(() => {
+          const current = window.scrollY > 20;
+          if (current !== prev) {
+            prev = current;
+            setIsScrolled(current);
+          }
+          ticking = false;
+        });
+        ticking = true;
+      }
     };
-    window.addEventListener('scroll', handleScroll);
-    return () => window.removeEventListener('scroll', handleScroll);
+
+    window.addEventListener("scroll", handleScroll, { passive: true });
+    return () => window.removeEventListener("scroll", handleScroll);
   }, []);
 
   const handleNavClick = (sectionId: string) => {
     setIsMobileMenuOpen(false);
-    if (currentView !== 'landing') {
-      setView('landing');
-      // Delay scrolling slightly to allow rendering
+    if (!isLanding) {
+      navigate(ROUTES.HOME);
       setTimeout(() => {
-        scrollToSection(sectionId);
+        scrollToSection?.(sectionId);
       }, 100);
     } else {
-      scrollToSection(sectionId);
+      scrollToSection?.(sectionId);
     }
   };
 
+  const isDeploymentConsole =
+    location.pathname.startsWith('/dashboard/deployments') ||
+    location.pathname.startsWith('/deployments');
+
+  // Dashboard and Dedicated Deployment Console have their own full-page chrome
+  if (isDashboard || isDeploymentConsole) {
+    return null;
+  }
+
   return (
-    <nav
+    <header
       id="main-navbar"
-      className={`fixed top-0 left-0 right-0 z-50 transition-all duration-300 ${
-        isScrolled || currentView !== 'landing'
-          ? 'glass-header py-4 shadow-lg'
-          : 'bg-transparent py-6'
-      }`}
+      className="fixed top-0 left-0 right-0 z-50 flex justify-center px-4 pt-3 sm:pt-4 pointer-events-none transition-all duration-300"
     >
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-        <div className="flex items-center justify-between">
-          {/* Logo */}
-          <div
-            id="navbar-logo-container"
-            onClick={() => setView('landing')}
-            className="flex items-center space-x-2.5 cursor-pointer group"
+      <div
+        className={`pointer-events-auto w-full max-w-6xl rounded-2xl transition-all duration-300 ease-out border ${
+          isScrolled
+            ? 'bg-white/80 dark:bg-[#16191f]/85 backdrop-blur-2xl border-white/80 dark:border-[#282d37] shadow-[0_12px_36px_0_rgba(0,0,0,0.08)] dark:shadow-[0_12px_36px_0_rgba(0,0,0,0.4)] py-2'
+            : 'bg-white/40 dark:bg-[#16191f]/60 backdrop-blur-xl border-white/60 dark:border-[#282d37] hover:bg-white/55 dark:hover:bg-[#16191f]/80 hover:border-white/80 dark:hover:border-[#374151] py-2.5 shadow-[0_8px_30px_0_rgba(0,0,0,0.06)] dark:shadow-[0_8px_30px_0_rgba(0,0,0,0.3)]'
+        } px-5 sm:px-6 flex items-center justify-between`}
+      >
+        {/* LEFT: Brand / Logo */}
+        <div className="flex items-center">
+          <div 
+            onClick={() => navigate(isAuthApp ? ROUTES.DASHBOARD : ROUTES.HOME)}
+            className="flex items-center gap-2.5 cursor-pointer group transition-transform duration-200 hover:scale-[1.01]"
           >
-            <div className="relative flex items-center justify-center w-8 h-8 rounded-lg bg-gradient-to-br from-blue-500 to-cyan-400 shadow-lg shadow-blue-500/20 group-hover:scale-105 transition-all duration-300">
-              <svg className="w-5 h-5 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M13 10V3L4 14h7v7l9-11h-7z" />
-              </svg>
-            </div>
-            <div className="flex flex-col">
-              <span className="font-sans font-bold text-xl tracking-tight text-white flex items-center gap-1.5 leading-none">
-                CloudForge
-                <span className="text-[10px] uppercase font-mono font-bold tracking-widest text-blue-400 bg-blue-950/40 px-1.5 py-0.5 rounded border border-blue-900/40">
-                  v2.0
-                </span>
-              </span>
-              <span className="text-[10px] font-mono tracking-wider text-gray-500 group-hover:text-gray-400 transition-colors leading-none mt-1">
-                From Code to Cloud
-              </span>
-            </div>
+            <Logo />
           </div>
+        </div>
 
-          {/* Desktop Navigation */}
-          {currentView === 'landing' ? (
-            <div id="desktop-nav-links" className="hidden md:flex items-center space-x-8">
-              <button
-                id="nav-link-features"
-                onClick={() => handleNavClick('features')}
-                className="text-sm font-medium text-gray-400 hover:text-white transition-colors cursor-pointer"
+        {/* CENTER: Navigation Links (Landing only) */}
+        {isLanding && (
+          <nav className="hidden md:flex items-center gap-1 sm:gap-2 text-[13px] font-medium text-slate-700 dark:text-white/90">
+            <a
+              href="#features"
+              onClick={(e) => {
+                e.preventDefault();
+                handleNavClick("features");
+              }}
+              className="px-3 py-1.5 rounded-lg hover:text-blue-600 dark:hover:text-white hover:bg-white/60 dark:hover:bg-white/10 transition-all duration-200"
+            >
+              Features
+            </a>
+            <a
+              href="#why-choose-us"
+              onClick={(e) => {
+                e.preventDefault();
+                handleNavClick("why-choose-us");
+              }}
+              className="px-3 py-1.5 rounded-lg hover:text-blue-600 dark:hover:text-white hover:bg-white/60 dark:hover:bg-white/10 transition-all duration-200"
+            >
+              Why Choose Us
+            </a>
+            <a
+              href="#faq"
+              onClick={(e) => {
+                e.preventDefault();
+                handleNavClick("faq");
+              }}
+              className="px-3 py-1.5 rounded-lg hover:text-blue-600 dark:hover:text-white hover:bg-white/60 dark:hover:bg-white/10 transition-all duration-200"
+            >
+              FAQ
+            </a>
+          </nav>
+        )}
+
+        {/* RIGHT: Actions & CTAs */}
+        <div className="hidden md:flex items-center gap-2">
+          {/* Light / Dark Theme Toggle Button */}
+          <ThemeToggle />
+
+          {/* GitHub: secondary / utility action (subtle / ghost with icon) */}
+          <a
+            href="https://github.com/Shivrkc/cloudforge"
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label="GitHub Repository"
+            className="inline-flex items-center justify-center gap-1.5 h-8 px-3.5 text-xs font-medium text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white border border-transparent hover:border-slate-200/60 dark:hover:border-white/10 hover:bg-white/60 dark:hover:bg-white/10 rounded-xl transition-all duration-200 ease-out active:scale-95 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/50 focus-visible:ring-offset-1"
+          >
+            <GithubLogo className="w-3.5 h-3.5 fill-current" />
+            <span>GitHub</span>
+          </a>
+
+          {!isAuthApp && (
+            <>
+              {/* Login: secondary action (subtle / ghost) */}
+              <button 
+                onClick={() => navigate(ROUTES.LOGIN)}
+                className={`inline-flex items-center justify-center h-8 px-3.5 text-xs font-medium rounded-xl border transition-all duration-200 ease-out active:scale-95 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/50 focus-visible:ring-offset-1 ${
+                  isLogin 
+                    ? "text-blue-600 dark:text-white bg-white/60 dark:bg-white/10 border-slate-200/60 dark:border-white/10 font-semibold" 
+                    : "text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white border-transparent hover:border-slate-200/60 dark:hover:border-white/10 hover:bg-white/60 dark:hover:bg-white/10"
+                }`}
               >
-                Features
+                Login
               </button>
-              <button
-                id="nav-link-pricing"
-                onClick={() => handleNavClick('pricing')}
-                className="text-sm font-medium text-gray-400 hover:text-white transition-colors cursor-pointer"
+
+              {/* Sign Up: primary action (dark/filled pill with high contrast) */}
+              <button 
+                onClick={() => navigate(ROUTES.SIGNUP)}
+                className="inline-flex items-center justify-center h-8 px-3.5 text-xs font-semibold rounded-xl border border-slate-900 dark:border-[#f1f3f5] bg-slate-900 text-white dark:bg-[#f1f3f5] dark:text-[#0d0f12] hover:bg-slate-800 dark:hover:bg-white hover:border-slate-800 dark:hover:border-white shadow-xs hover:shadow-sm transition-all duration-200 ease-out active:scale-95 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/50 focus-visible:ring-offset-1"
               >
-                Pricing
+                Sign Up
               </button>
-              <button
-                id="nav-link-faq"
-                onClick={() => handleNavClick('faq')}
-                className="text-sm font-medium text-gray-400 hover:text-white transition-colors cursor-pointer"
-              >
-                FAQ
-              </button>
-              <a
-                id="nav-link-docs"
-                href="#docs"
-                onClick={(e) => {
-                  e.preventDefault();
-                  alert('Documentation is being generated as part of our interactive walkthrough! Check back soon.');
-                }}
-                className="text-sm font-medium text-gray-400 hover:text-white transition-colors"
-              >
-                Docs
-              </a>
-            </div>
-          ) : (
-            <div className="hidden md:flex items-center space-x-3">
-              <button
-                id="nav-link-back-home"
-                onClick={() => setView('landing')}
-                className="text-xs font-mono text-gray-400 hover:text-white transition-colors bg-zinc-900 border border-zinc-800 px-3 py-1.5 rounded-lg"
-              >
-                ← Back to Landing
-              </button>
-            </div>
+            </>
           )}
+        </div>
 
-          {/* User Auth CTAs */}
-          <div className="hidden md:flex items-center space-x-4">
-            <a
-              id="nav-github-icon"
-              href="https://github.com"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="p-2 text-gray-400 hover:text-white transition-colors"
-              aria-label="GitHub Repository"
-            >
-              <Github className="w-5 h-5" />
-            </a>
-
-            {currentView !== 'dashboard' ? (
-              <>
-                <button
-                  id="nav-btn-login"
-                  onClick={() => setView('login')}
-                  className="text-sm font-medium text-gray-400 hover:text-white px-4 py-2 cursor-pointer transition-colors"
-                >
-                  Login
-                </button>
-                <button
-                  id="nav-btn-signup"
-                  onClick={() => setView('signup')}
-                  className="bg-white text-black px-5 py-2 rounded-full text-sm font-bold hover:bg-gray-200 transition-all shadow-xl shadow-white/5 cursor-pointer"
-                >
-                  Sign Up
-                </button>
-              </>
-            ) : (
-              <button
-                id="nav-btn-logout"
-                onClick={() => setView('landing')}
-                className="text-sm font-medium text-gray-400 hover:text-white px-4 py-2 border border-zinc-800 hover:border-zinc-700 bg-zinc-900/50 rounded-xl transition-colors cursor-pointer"
-              >
-                Log Out
-              </button>
-            )}
-          </div>
-
-          {/* Mobile Menu Button */}
-          <div className="md:hidden flex items-center space-x-2">
-            <a
-              href="https://github.com"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="p-2 text-gray-400 hover:text-white transition-colors"
-              aria-label="GitHub"
-            >
-              <Github className="w-5 h-5" />
-            </a>
-            <button
-              id="mobile-menu-toggle"
-              onClick={() => setIsMobileMenuOpen(!isMobileMenuOpen)}
-              className="p-2 text-gray-400 hover:text-white hover:bg-zinc-900 rounded-lg transition-colors"
-            >
-              {isMobileMenuOpen ? <X className="w-6 h-6" /> : <Menu className="w-6 h-6" />}
-            </button>
-          </div>
+        {/* Mobile Toggle Buttons (Theme Toggle + Menu Toggle) */}
+        <div className="flex md:hidden items-center gap-2">
+          <ThemeToggle />
+          <button
+            onClick={() => setIsMobileMenuOpen(!isMobileMenuOpen)}
+            className="text-slate-800 dark:text-white/90 hover:text-blue-600 dark:hover:text-white p-2 rounded-xl bg-white/40 dark:bg-white/10 border border-white/60 dark:border-white/20 backdrop-blur-md transition-all active:scale-95"
+            aria-label="Toggle Navigation Menu"
+          >
+            {isMobileMenuOpen ? <X className="w-4 h-4" /> : <Menu className="w-4 h-4" />}
+          </button>
         </div>
       </div>
 
-      {/* Mobile Drawer Overlay */}
+      {/* Mobile Menu Dropdown */}
       {isMobileMenuOpen && (
-        <div id="mobile-nav-drawer" className="md:hidden absolute top-full left-0 right-0 glass shadow-2xl border-t border-zinc-900 py-6 px-4 space-y-4">
-          {currentView === 'landing' && (
-            <div className="flex flex-col space-y-3 pb-4 border-b border-zinc-800">
-              <button
-                onClick={() => handleNavClick('features')}
-                className="text-left py-2 text-base font-medium text-gray-400 hover:text-white transition-colors"
+        <div className="md:hidden pointer-events-auto absolute top-full left-4 right-4 mt-2 max-w-6xl mx-auto rounded-2xl bg-white/90 dark:bg-[#16191f]/95 backdrop-blur-2xl border border-white/80 dark:border-[#282d37] p-4 space-y-3 shadow-2xl transition-all text-slate-800 dark:text-[#f1f3f5]">
+          {isLanding && (
+            <div className="flex flex-col space-y-1 border-b border-slate-200/60 dark:border-[#282d37] pb-3">
+              <a 
+                href="#features" 
+                onClick={(e) => { e.preventDefault(); handleNavClick('features'); }}
+                className="text-sm font-medium text-slate-700 dark:text-slate-300 hover:text-blue-600 dark:hover:text-white py-2 px-3 rounded-xl hover:bg-white/60 dark:hover:bg-white/10 transition-colors"
               >
                 Features
-              </button>
-              <button
-                onClick={() => handleNavClick('pricing')}
-                className="text-left py-2 text-base font-medium text-gray-400 hover:text-white transition-colors"
+              </a>
+              <a 
+                href="#why-choose-us" 
+                onClick={(e) => { e.preventDefault(); handleNavClick('why-choose-us'); }}
+                className="text-sm font-medium text-slate-700 dark:text-slate-300 hover:text-blue-600 dark:hover:text-white py-2 px-3 rounded-xl hover:bg-white/60 dark:hover:bg-white/10 transition-colors"
               >
-                Pricing
-              </button>
-              <button
-                onClick={() => handleNavClick('faq')}
-                className="text-left py-2 text-base font-medium text-gray-400 hover:text-white transition-colors"
+                Why Choose Us
+              </a>
+              <a 
+                href="#faq" 
+                onClick={(e) => { e.preventDefault(); handleNavClick('faq'); }}
+                className="text-sm font-medium text-slate-700 dark:text-slate-300 hover:text-blue-600 dark:hover:text-white py-2 px-3 rounded-xl hover:bg-white/60 dark:hover:bg-white/10 transition-colors"
               >
                 FAQ
-              </button>
-              <a
-                href="#docs"
-                onClick={(e) => {
-                  e.preventDefault();
-                  alert('Documentation available in next phase!');
-                }}
-                className="py-2 text-base font-medium text-gray-400 hover:text-white transition-colors"
-              >
-                Docs
               </a>
             </div>
           )}
 
-          <div className="flex flex-col space-y-3">
-            {currentView !== 'dashboard' ? (
+          <div className="flex flex-col space-y-2 pt-1">
+            <a
+              href="https://github.com/Shivrkc/cloudforge"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center justify-center gap-2 w-full h-9 text-xs font-medium text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white border border-slate-200/80 dark:border-[#282d37] bg-white/40 dark:bg-[#1e222b] hover:bg-white/70 dark:hover:bg-[#252a35] rounded-xl transition-all duration-200 ease-out active:scale-[0.99] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/50"
+            >
+              <GithubLogo className="w-3.5 h-3.5 fill-current" />
+              <span>GitHub</span>
+            </a>
+
+            {!isAuthApp && (
               <>
                 <button
                   onClick={() => {
                     setIsMobileMenuOpen(false);
-                    setView('login');
+                    navigate(ROUTES.LOGIN);
                   }}
-                  className="w-full text-center py-2.5 text-base font-medium text-gray-400 hover:text-white border border-zinc-800 bg-zinc-900/40 rounded-xl transition-colors"
+                  className={`inline-flex items-center justify-center w-full h-9 text-xs font-medium transition-all duration-200 ease-out rounded-xl border active:scale-[0.99] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/50 ${
+                    isLogin 
+                      ? "text-blue-600 dark:text-white bg-white/60 dark:bg-white/10 border-slate-200/80 dark:border-white/10 font-semibold"
+                      : "text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white border-slate-200/80 dark:border-[#282d37] bg-white/40 dark:bg-[#1e222b] hover:bg-white/70 dark:hover:bg-[#252a35]"
+                  }`}
                 >
-                  Log In
+                  Login
                 </button>
+
                 <button
                   onClick={() => {
                     setIsMobileMenuOpen(false);
-                    setView('signup');
+                    navigate(ROUTES.SIGNUP);
                   }}
-                  className="w-full text-center py-2.5 text-base font-medium text-white bg-blue-600 hover:bg-blue-500 rounded-xl transition-colors"
+                  className="inline-flex items-center justify-center w-full h-9 text-xs font-semibold transition-all duration-200 ease-out rounded-xl bg-slate-900 text-white dark:bg-[#f1f3f5] dark:text-[#0d0f12] hover:bg-slate-800 dark:hover:bg-white border border-slate-900 dark:border-[#f1f3f5] shadow-xs active:scale-[0.99] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/50"
                 >
                   Sign Up
                 </button>
               </>
-            ) : (
-              <button
-                onClick={() => {
-                  setIsMobileMenuOpen(false);
-                  setView('landing');
-                }}
-                className="w-full text-center py-2.5 text-base font-medium text-gray-400 hover:text-white border border-zinc-800 bg-zinc-900/40 rounded-xl transition-colors"
-              >
-                Log Out
-              </button>
             )}
           </div>
         </div>
       )}
-    </nav>
+    </header>
   );
 }
