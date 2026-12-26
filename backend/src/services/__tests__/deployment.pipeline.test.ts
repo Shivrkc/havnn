@@ -25,6 +25,7 @@ async function runTests() {
     return w;
   };
   const createdImageTags = new Set<string>();
+  const createdWorkspacePaths = new Set<string>();
 
   let userA: any;
   let userB: any;
@@ -268,6 +269,7 @@ async function runTests() {
 
       // Create a mock scratch workspace for stale deployment
       const staleWorkspace = path.resolve(SCRATCH_ROOT_DIR, staleDep.id);
+      createdWorkspacePaths.add(staleWorkspace);
       await fs.promises.mkdir(staleWorkspace, { recursive: true });
       await fs.promises.writeFile(path.join(staleWorkspace, "leftover.txt"), "stranded data");
 
@@ -427,6 +429,7 @@ async function runTests() {
 
       const testWorker = trackWorker(new DeploymentWorker(`test-worker-e2e-${runId}`, async (depId) => {
         const wsDir = path.resolve(SCRATCH_ROOT_DIR, depId);
+        createdWorkspacePaths.add(wsDir);
         const rDir = path.join(wsDir, "repo");
         await fs.promises.mkdir(rDir, { recursive: true });
         await fs.promises.writeFile(
@@ -499,6 +502,7 @@ async function runTests() {
 
       const failWorker = trackWorker(new DeploymentWorker(`test-worker-fail-${runId}`, async (depId) => {
         const wsDir = path.resolve(SCRATCH_ROOT_DIR, depId);
+        createdWorkspacePaths.add(wsDir);
         const rDir = path.join(wsDir, "repo");
         await fs.promises.mkdir(rDir, { recursive: true });
         await fs.promises.writeFile(
@@ -506,6 +510,7 @@ async function runTests() {
           "FROM alpine:latest\nRUN false\n"
         );
         const tag = `cloudforge/deployment-${depId}:failtest`;
+        createdImageTags.add(tag);
         await prisma.deployment.update({
           where: { id: depId },
           data: { commitSha: "2222222222222222222222222222222222222222", imageTag: tag },
@@ -574,6 +579,7 @@ async function runTests() {
           throw new Error("Simulated repository clone crash.");
         }
         const wsDir = path.resolve(SCRATCH_ROOT_DIR, depId);
+        createdWorkspacePaths.add(wsDir);
         const rDir = path.join(wsDir, "repo");
         await fs.promises.mkdir(rDir, { recursive: true });
         await fs.promises.writeFile(
@@ -1083,6 +1089,11 @@ async function runTests() {
     deploymentWorker.stop();
     for (const tag of createdImageTags) {
       await deleteDockerImage(tag).catch(() => {});
+    }
+    for (const workspacePath of createdWorkspacePaths) {
+      await fs.promises.rm(workspacePath, { recursive: true, force: true }).catch((cleanupErr) => {
+        console.warn(`Workspace cleanup warning for ${workspacePath}:`, cleanupErr);
+      });
     }
     try {
       const projectIds = [projectA?.id, projectB?.id].filter(Boolean);
